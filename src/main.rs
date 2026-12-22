@@ -6,6 +6,8 @@ mod chart_widget;
 mod drawing;
 mod model;
 mod theme;
+mod trade_panel;
+mod trading;
 mod transform;
 
 use app::MyRustTvApp;

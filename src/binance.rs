@@ -10,8 +10,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 use url::Url;
 
-const REST_BASE: &str = "https://fapi.binance.com";
-const WS_BASE: &str = "wss://fstream.binance.com/ws";
+pub(crate) const REST_BASE: &str = "https://fapi.binance.com";
+pub(crate) const WS_BASE: &str = "wss://fstream.binance.com/ws";
 
 pub fn parse_rest_klines(body: &str) -> Result<Vec<Candle>, String> {
     let rows: Vec<serde_json::Value> =
@@ -71,7 +71,7 @@ fn parse_f64_val(v: &serde_json::Value) -> Result<f64, String> {
     }
 }
 
-fn normalize_proxy(proxy_url: &str) -> Option<String> {
+pub(crate) fn normalize_proxy(proxy_url: &str) -> Option<String> {
     let trimmed = proxy_url.trim();
     if trimmed.is_empty() {
         return None;
@@ -83,7 +83,7 @@ fn normalize_proxy(proxy_url: &str) -> Option<String> {
     }
 }
 
-fn build_http_client(proxy_url: &str) -> Result<reqwest::Client, String> {
+pub(crate) fn build_http_client(proxy_url: &str) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
     if let Some(proxy) = normalize_proxy(proxy_url) {
         builder = builder.proxy(
@@ -156,7 +156,7 @@ where
     Err("WebSocket 流结束".to_string())
 }
 
-async fn connect_ws_via_http_proxy(
+pub(crate) async fn connect_ws_via_http_proxy(
     ws_url: &str,
     proxy_url: &str,
 ) -> Result<WebSocketStream<tokio_native_tls::TlsStream<TcpStream>>, String> {
@@ -241,6 +241,10 @@ impl BinanceFeed {
 
     pub fn current_request_id(&self) -> u64 {
         self.request_id
+    }
+
+    pub fn rt_handle(&self) -> tokio::runtime::Handle {
+        self.rt.handle().clone()
     }
 
     pub fn try_recv(&self) -> Option<MarketEvent> {

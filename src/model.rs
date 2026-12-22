@@ -128,6 +128,8 @@ pub struct AppConfig {
     pub default_risk_usdt: f64,
     pub theme: ThemeMode,
     pub candle_style: CandleStyle,
+    pub confirm_orders: bool,
+    pub max_order_notional_usdt: f64,
 }
 
 impl Default for AppConfig {
@@ -146,6 +148,8 @@ impl Default for AppConfig {
             default_risk_usdt: 100.0,
             theme: ThemeMode::Dark,
             candle_style: CandleStyle::Solid,
+            confirm_orders: true,
+            max_order_notional_usdt: 10_000.0,
         }
     }
 }

@@ -4,6 +4,7 @@ use crate::drawing::{
 };
 use crate::model::{format_price, format_volume, Candle, ConnectionStatus, Timeframe};
 use crate::theme::{contrast_fg, CandleStyle, ThemePalette};
+use crate::trading::{OpenOrder, PositionInfo};
 use crate::transform::{nice_step, ChartTransform, Viewport};
 use chrono::{DateTime, Local, TimeZone};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Rounding, Sense, Shape, Stroke, Ui, Vec2};
@@ -26,6 +27,19 @@ struct DragState {
     pushed_undo: bool,
 }
 
+#[derive(Debug, Clone)]
+pub enum ChartTradeAction {
+    ClosePosition(PositionInfo),
+    CancelOrder(OpenOrder),
+    ModifyOrder { order: OpenOrder, new_price: f64 },
+    OrderFromPositionBox {
+        entry_price: f64,
+        stop_price: f64,
+        target_price: f64,
+        qty: f64,
+    },
+}
+
 #[derive(Default)]
 pub struct ChartInteractionState {
     pub selected_id: Option<u64>,
@@ -33,6 +47,7 @@ pub struct ChartInteractionState {
     pub edit_popup_pos: Pos2,
     placing: Option<PlacingState>,
     dragging: Option<DragState>,
+    dragging_order: Option<(OpenOrder, f64)>,
     measure: Option<(Anchor, Anchor)>,
     measuring_active: bool,
 }
@@ -41,6 +56,7 @@ pub struct ChartRenderOutput {
     pub need_older_history: bool,
     pub drawings_dirty: bool,
     pub config_dirty: bool,
+    pub trade_action: Option<ChartTradeAction>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -56,6 +72,8 @@ pub fn render_chart(
     candle_style: CandleStyle,
     palette: &ThemePalette,
     status: &ConnectionStatus,
+    positions: &[PositionInfo],
+    open_orders: &[OpenOrder],
     drawings: &mut DrawingStore,
     state: &mut ChartInteractionState,
 ) -> ChartRenderOutput {
@@ -63,6 +81,7 @@ pub fn render_chart(
         need_older_history: false,
         drawings_dirty: false,
         config_dirty: false,
+        trade_action: None,
     };
 
     let total_rect = ui.available_rect_before_wrap();
@@ -258,8 +277,13 @@ pub fn render_chart(
     if plot_resp.clicked() {
         if let Some(pos) = plot_resp.interact_pointer_pos() {
             state.edit_popup_id = None;
-            let anchor = resolve_anchor(pos, &transform, &mut snapped_ring);
-            match *active_tool {
+            if let Some(act) =
+                hit_test_trade_buttons(symbol, positions, open_orders, pos, plot_rect, &transform)
+            {
+                out.trade_action = Some(act);
+            } else {
+                let anchor = resolve_anchor(pos, &transform, &mut snapped_ring);
+                match *active_tool {
                 ToolKind::Cursor => {
                     state.measure = None;
                     state.selected_id =
@@ -352,6 +376,7 @@ pub fn render_chart(
                     }
                 }
             }
+            }
         }
     }
 
@@ -380,6 +405,8 @@ pub fn render_chart(
                             });
                         }
                     }
+                } else if let Some(ord) = hit_test_order_line(symbol, open_orders, pos, &transform) {
+                    state.dragging_order = Some((ord.clone(), ord.display_price()));
                 }
             }
         }
@@ -421,6 +448,10 @@ pub fn render_chart(
                     *target = updated;
                 }
             }
+        } else if let Some((_, ref mut preview_price)) = state.dragging_order {
+            if let Some(pos) = pointer_pos {
+                *preview_price = transform.y_to_price(pos.y).max(1e-9);
+            }
         } else if *active_tool == ToolKind::Cursor {
             let delta = plot_resp.drag_delta();
             if delta != Vec2::ZERO {
@@ -444,6 +475,11 @@ pub fn render_chart(
         if let Some(drag) = state.dragging.take() {
             if drag.pushed_undo {
                 out.drawings_dirty = true;
+            }
+        }
+        if let Some((order, new_price)) = state.dragging_order.take() {
+            if (new_price - order.display_price()).abs() > 1e-9 {
+                out.trade_action = Some(ChartTradeAction::ModifyOrder { order, new_price });
             }
         }
     }
@@ -618,6 +654,19 @@ pub fn render_chart(
             );
         }
     }
+
+    draw_exchange_overlays(
+        &plot_painter,
+        painter,
+        plot_rect,
+        price_axis_rect,
+        symbol,
+        positions,
+        open_orders,
+        state.dragging_order.as_ref(),
+        &transform,
+        palette,
+    );
 
     if let Some((start, end)) = state.measure {
         draw_measure_overlay(&plot_painter, start, end, &transform, interval_ms, palette);
@@ -1339,7 +1388,14 @@ fn render_drawing_popup(
                         out.drawings_dirty = true;
                     }
                 }
-                DrawingKind::PositionBox { risk_usdt, .. } => {
+                DrawingKind::PositionBox {
+                    is_long,
+                    entry,
+                    stop_price,
+                    target_price,
+                    risk_usdt,
+                    ..
+                } => {
                     ui.horizontal(|ui| {
                         ui.label("单笔风险 (USDT):");
                         if ui
@@ -1349,6 +1405,22 @@ fn render_drawing_popup(
                             out.drawings_dirty = true;
                         }
                     });
+                    if ui.button("按此仓位盒下单").clicked() {
+                        let m = calc_position_metrics(
+                            *is_long,
+                            entry.price,
+                            *stop_price,
+                            *target_price,
+                            *risk_usdt,
+                        );
+                        out.trade_action = Some(ChartTradeAction::OrderFromPositionBox {
+                            entry_price: entry.price,
+                            stop_price: *stop_price,
+                            target_price: *target_price,
+                            qty: m.qty,
+                        });
+                        close = true;
+                    }
                 }
             }
 
@@ -1393,4 +1465,220 @@ fn render_drawing_popup(
         }
     }
     close
+}
+
+fn position_close_btn_rect(plot_rect: Rect, y: f32) -> Rect {
+    Rect::from_min_size(Pos2::new(plot_rect.right() - 48.0, y - 10.0), Vec2::new(42.0, 20.0))
+}
+
+fn order_cancel_btn_rect(plot_rect: Rect, y: f32) -> Rect {
+    Rect::from_min_size(Pos2::new(plot_rect.right() - 28.0, y - 10.0), Vec2::new(22.0, 20.0))
+}
+
+fn hit_test_trade_buttons(
+    symbol: &str,
+    positions: &[PositionInfo],
+    open_orders: &[OpenOrder],
+    pos: Pos2,
+    plot_rect: Rect,
+    transform: &ChartTransform,
+) -> Option<ChartTradeAction> {
+    for p in positions {
+        if !p.symbol.eq_ignore_ascii_case(symbol) {
+            continue;
+        }
+        let y = transform.price_to_y(p.entry_price);
+        if position_close_btn_rect(plot_rect, y).contains(pos) {
+            return Some(ChartTradeAction::ClosePosition(p.clone()));
+        }
+    }
+    for o in open_orders {
+        if !o.symbol.eq_ignore_ascii_case(symbol) {
+            continue;
+        }
+        let y = transform.price_to_y(o.display_price());
+        if order_cancel_btn_rect(plot_rect, y).contains(pos) {
+            return Some(ChartTradeAction::CancelOrder(o.clone()));
+        }
+    }
+    None
+}
+
+fn hit_test_order_line(
+    symbol: &str,
+    open_orders: &[OpenOrder],
+    pos: Pos2,
+    transform: &ChartTransform,
+) -> Option<OpenOrder> {
+    for o in open_orders {
+        if !o.symbol.eq_ignore_ascii_case(symbol) {
+            continue;
+        }
+        let y = transform.price_to_y(o.display_price());
+        if (pos.y - y).abs() <= 6.5 {
+            return Some(o.clone());
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_exchange_overlays(
+    plot_painter: &egui::Painter,
+    painter: &egui::Painter,
+    plot_rect: Rect,
+    price_axis_rect: Rect,
+    symbol: &str,
+    positions: &[PositionInfo],
+    open_orders: &[OpenOrder],
+    dragging_order: Option<&(OpenOrder, f64)>,
+    transform: &ChartTransform,
+    palette: &ThemePalette,
+) {
+    for pos in positions {
+        if !pos.symbol.eq_ignore_ascii_case(symbol) {
+            continue;
+        }
+        let is_long = pos.position_amt > 0.0;
+        let color = if is_long { palette.bull } else { palette.bear };
+        let y = transform.price_to_y(pos.entry_price);
+        if y >= plot_rect.top() && y <= plot_rect.bottom() {
+            plot_painter.line_segment(
+                [Pos2::new(plot_rect.left(), y), Pos2::new(plot_rect.right(), y)],
+                Stroke::new(1.3_f32, color),
+            );
+            let side_txt = if is_long { "多" } else { "空" };
+            let pnl_color = if pos.unrealized_pnl >= 0.0 {
+                palette.bull
+            } else {
+                palette.bear
+            };
+            let info = format!(
+                "{side_txt} {}x | {:.4} | 均价 {} | {:+.2} U",
+                pos.leverage,
+                pos.position_amt.abs(),
+                format_price(pos.entry_price),
+                pos.unrealized_pnl
+            );
+            let galley = plot_painter.layout_no_wrap(info, FontId::monospace(11.0), Color32::WHITE);
+            let close_btn = position_close_btn_rect(plot_rect, y);
+            let tag_rect = Rect::from_min_size(
+                Pos2::new(close_btn.left() - galley.size().x - 14.0, y - 10.0),
+                Vec2::new(galley.size().x + 12.0, 20.0),
+            );
+            plot_painter.rect_filled(tag_rect, Rounding::same(3.0), pnl_color);
+            plot_painter.galley(
+                Pos2::new(tag_rect.left() + 6.0, tag_rect.center().y - galley.size().y * 0.5),
+                galley,
+                Color32::WHITE,
+            );
+            plot_painter.rect_filled(close_btn, Rounding::same(3.0), Color32::from_rgb(51, 65, 85));
+            plot_painter.text(
+                close_btn.center(),
+                Align2::CENTER_CENTER,
+                "平仓",
+                FontId::proportional(11.0),
+                Color32::WHITE,
+            );
+            draw_price_badge(
+                painter,
+                price_axis_rect,
+                y,
+                &format_price(pos.entry_price),
+                color,
+                Color32::WHITE,
+                18.0,
+            );
+        }
+
+        if pos.liquidation_price > 0.0 {
+            let ly = transform.price_to_y(pos.liquidation_price);
+            if ly >= plot_rect.top() && ly <= plot_rect.bottom() {
+                let liq_color = Color32::from_rgb(245, 158, 11);
+                plot_painter.extend(Shape::dashed_line(
+                    &[Pos2::new(plot_rect.left(), ly), Pos2::new(plot_rect.right(), ly)],
+                    Stroke::new(1.1_f32, liq_color),
+                    5.0,
+                    4.0,
+                ));
+                plot_painter.text(
+                    Pos2::new(plot_rect.right() - 10.0, ly - 3.0),
+                    Align2::RIGHT_BOTTOM,
+                    format!("强平 {}", format_price(pos.liquidation_price)),
+                    FontId::proportional(11.0),
+                    liq_color,
+                );
+                draw_price_badge(
+                    painter,
+                    price_axis_rect,
+                    ly,
+                    &format_price(pos.liquidation_price),
+                    liq_color,
+                    Color32::BLACK,
+                    18.0,
+                );
+            }
+        }
+    }
+
+    for ord in open_orders {
+        if !ord.symbol.eq_ignore_ascii_case(symbol) {
+            continue;
+        }
+        let price = dragging_order
+            .filter(|(d, _)| d.order_id == ord.order_id)
+            .map(|(_, p)| *p)
+            .unwrap_or_else(|| ord.display_price());
+        if price <= 0.0 {
+            continue;
+        }
+        let y = transform.price_to_y(price);
+        if y < plot_rect.top() || y > plot_rect.bottom() {
+            continue;
+        }
+        let color = match ord.order_type.as_str() {
+            "STOP_MARKET" | "STOP" => Color32::from_rgb(245, 158, 11),
+            "TAKE_PROFIT_MARKET" | "TAKE_PROFIT" => Color32::from_rgb(14, 165, 233),
+            _ if ord.side == "BUY" => palette.bull,
+            _ => palette.bear,
+        };
+        plot_painter.extend(Shape::dashed_line(
+            &[Pos2::new(plot_rect.left(), y), Pos2::new(plot_rect.right(), y)],
+            Stroke::new(1.2_f32, color),
+            5.0,
+            3.0,
+        ));
+
+        let side_cn = if ord.side == "BUY" { "买" } else { "卖" };
+        let info = format!("{} {side_cn} {:.4}", ord.type_cn(), ord.orig_qty);
+        let galley = plot_painter.layout_no_wrap(info, FontId::monospace(10.5), Color32::WHITE);
+        let cancel_btn = order_cancel_btn_rect(plot_rect, y);
+        let tag_rect = Rect::from_min_size(
+            Pos2::new(cancel_btn.left() - galley.size().x - 12.0, y - 10.0),
+            Vec2::new(galley.size().x + 10.0, 20.0),
+        );
+        plot_painter.rect_filled(tag_rect, Rounding::same(3.0), color);
+        plot_painter.galley(
+            Pos2::new(tag_rect.left() + 5.0, tag_rect.center().y - galley.size().y * 0.5),
+            galley,
+            Color32::WHITE,
+        );
+        plot_painter.rect_filled(cancel_btn, Rounding::same(3.0), Color32::from_rgb(51, 65, 85));
+        plot_painter.text(
+            cancel_btn.center(),
+            Align2::CENTER_CENTER,
+            "×",
+            FontId::proportional(13.0),
+            Color32::WHITE,
+        );
+        draw_price_badge(
+            painter,
+            price_axis_rect,
+            y,
+            &format_price(price),
+            color,
+            contrast_fg(color),
+            18.0,
+        );
+    }
 }
