@@ -1,7 +1,6 @@
 use crate::drawing::ToolKind;
 use egui::{
-    Align2, Color32, FontId, Pos2, Rect, Response, Rounding, Sense, Shape, Stroke, Ui, Vec2,
-    Visuals,
+    Color32, FontId, Pos2, Rect, Response, Rounding, Sense, Shape, Stroke, Ui, Vec2, Visuals,
 };
 use serde::{Deserialize, Serialize};
 
@@ -195,17 +194,13 @@ pub fn apply_egui_theme(ctx: &egui::Context, mode: ThemeMode) {
 }
 
 pub fn pill_button(ui: &mut Ui, label: &str, selected: bool, p: &ThemePalette) -> Response {
-    let font = FontId::proportional(12.0);
-    let text_color = if selected {
-        p.active_text
-    } else {
-        p.text_secondary
-    };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font.clone(), text_color);
-    let desired = Vec2::new(galley.size().x + 14.0, 26.0);
-    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::proportional(12.0),
+        Color32::PLACEHOLDER,
+    );
+    let text_size = galley.size();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(text_size.x + 14.0, 26.0), Sense::click());
 
     if ui.is_rect_visible(rect) {
         let bg = if selected {
@@ -233,7 +228,7 @@ pub fn pill_button(ui: &mut Ui, label: &str, selected: bool, p: &ThemePalette) -
             p.text_secondary
         };
         ui.painter()
-            .text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+            .galley(rect.center() - text_size * 0.5, galley, fg);
     }
     resp
 }
@@ -299,13 +294,31 @@ pub fn rail_icon_button(
     resp.on_hover_text(tooltip)
 }
 
-pub fn draw_tool_icon(painter: &egui::Painter, r: Rect, fg: Color32, tool: ToolKind, p: &ThemePalette) {
+pub fn draw_tool_icon(
+    painter: &egui::Painter,
+    r: Rect,
+    fg: Color32,
+    tool: ToolKind,
+    p: &ThemePalette,
+) {
     let s = Stroke::new(1.4_f32, fg);
     match tool {
         ToolKind::Cursor => {
             let c = r.center();
-            painter.line_segment([Pos2::new(r.left() + 1.0, c.y), Pos2::new(r.right() - 1.0, c.y)], s);
-            painter.line_segment([Pos2::new(c.x, r.top() + 1.0), Pos2::new(c.x, r.bottom() - 1.0)], s);
+            painter.line_segment(
+                [
+                    Pos2::new(r.left() + 1.0, c.y),
+                    Pos2::new(r.right() - 1.0, c.y),
+                ],
+                s,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x, r.top() + 1.0),
+                    Pos2::new(c.x, r.bottom() - 1.0),
+                ],
+                s,
+            );
             painter.circle_filled(c, 1.8, fg);
         }
         ToolKind::HorizontalLine => {
@@ -325,39 +338,35 @@ pub fn draw_tool_icon(painter: &egui::Painter, r: Rect, fg: Color32, tool: ToolK
             painter.rect_stroke(box_r, 1.5, s);
             let cy = box_r.center().y;
             painter.extend(Shape::dashed_line(
-                &[Pos2::new(box_r.left() + 2.0, cy), Pos2::new(box_r.right() - 2.0, cy)],
+                &[
+                    Pos2::new(box_r.left() + 2.0, cy),
+                    Pos2::new(box_r.right() - 2.0, cy),
+                ],
                 Stroke::new(1.0_f32, fg),
                 2.5,
                 2.0,
             ));
         }
-        ToolKind::LongPosition => {
+        ToolKind::LongPosition | ToolKind::ShortPosition => {
+            let is_long = tool == ToolKind::LongPosition;
+            let split_y = r.center().y + if is_long { 1.5 } else { -1.5 };
+            let (top_c, bot_c) = if is_long {
+                (p.bull, p.bear)
+            } else {
+                (p.bear, p.bull)
+            };
             let top = Rect::from_min_max(
                 Pos2::new(r.left() + 1.5, r.top() + 1.5),
-                Pos2::new(r.right() - 1.5, r.center().y + 1.5),
+                Pos2::new(r.right() - 1.5, split_y),
             );
             let bot = Rect::from_min_max(
-                Pos2::new(r.left() + 1.5, r.center().y + 1.5),
+                Pos2::new(r.left() + 1.5, split_y),
                 Pos2::new(r.right() - 1.5, r.bottom() - 1.5),
             );
-            painter.rect_filled(top, 1.0, p.bull.linear_multiply(0.45));
-            painter.rect_stroke(top, 1.0, Stroke::new(1.1_f32, p.bull));
-            painter.rect_filled(bot, 1.0, p.bear.linear_multiply(0.45));
-            painter.rect_stroke(bot, 1.0, Stroke::new(1.1_f32, p.bear));
-        }
-        ToolKind::ShortPosition => {
-            let top = Rect::from_min_max(
-                Pos2::new(r.left() + 1.5, r.top() + 1.5),
-                Pos2::new(r.right() - 1.5, r.center().y - 1.5),
-            );
-            let bot = Rect::from_min_max(
-                Pos2::new(r.left() + 1.5, r.center().y - 1.5),
-                Pos2::new(r.right() - 1.5, r.bottom() - 1.5),
-            );
-            painter.rect_filled(top, 1.0, p.bear.linear_multiply(0.45));
-            painter.rect_stroke(top, 1.0, Stroke::new(1.1_f32, p.bear));
-            painter.rect_filled(bot, 1.0, p.bull.linear_multiply(0.45));
-            painter.rect_stroke(bot, 1.0, Stroke::new(1.1_f32, p.bull));
+            for (rect, col) in [(top, top_c), (bot, bot_c)] {
+                painter.rect_filled(rect, 1.0, col.linear_multiply(0.45));
+                painter.rect_stroke(rect, 1.0, Stroke::new(1.1_f32, col));
+            }
         }
         ToolKind::Measure => {
             let box_r = Rect::from_min_max(
@@ -377,30 +386,40 @@ pub fn draw_tool_icon(painter: &egui::Painter, r: Rect, fg: Color32, tool: ToolK
     }
 }
 
-pub fn draw_undo_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
+fn draw_history_arrow(painter: &egui::Painter, r: Rect, fg: Color32, left_arrow: bool) {
     let s = Stroke::new(1.4_f32, fg);
-    let left = Pos2::new(r.left() + 2.0, r.center().y - 2.0);
-    let right = Pos2::new(r.right() - 2.0, r.center().y - 2.0);
+    let y = r.center().y - 2.0;
+    let left = Pos2::new(r.left() + 2.0, y);
+    let right = Pos2::new(r.right() - 2.0, y);
     painter.line_segment([left, right], s);
-    painter.line_segment([right, Pos2::new(right.x, r.bottom() - 2.5)], s);
-    painter.line_segment([left, Pos2::new(left.x + 4.0, left.y - 3.5)], s);
-    painter.line_segment([left, Pos2::new(left.x + 4.0, left.y + 3.5)], s);
+    let (tip, tail, dx) = if left_arrow {
+        (left, right, 4.0)
+    } else {
+        (right, left, -4.0)
+    };
+    painter.line_segment([tail, Pos2::new(tail.x, r.bottom() - 2.5)], s);
+    painter.line_segment([tip, Pos2::new(tip.x + dx, tip.y - 3.5)], s);
+    painter.line_segment([tip, Pos2::new(tip.x + dx, tip.y + 3.5)], s);
+}
+
+pub fn draw_undo_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
+    draw_history_arrow(painter, r, fg, true);
 }
 
 pub fn draw_redo_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
-    let s = Stroke::new(1.4_f32, fg);
-    let left = Pos2::new(r.left() + 2.0, r.center().y - 2.0);
-    let right = Pos2::new(r.right() - 2.0, r.center().y - 2.0);
-    painter.line_segment([left, right], s);
-    painter.line_segment([left, Pos2::new(left.x, r.bottom() - 2.5)], s);
-    painter.line_segment([right, Pos2::new(right.x - 4.0, right.y - 3.5)], s);
-    painter.line_segment([right, Pos2::new(right.x - 4.0, right.y + 3.5)], s);
+    draw_history_arrow(painter, r, fg, false);
 }
 
 pub fn draw_trash_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
     let s = Stroke::new(1.3_f32, fg);
     let top_y = r.top() + 3.5;
-    painter.line_segment([Pos2::new(r.left() + 2.0, top_y), Pos2::new(r.right() - 2.0, top_y)], s);
+    painter.line_segment(
+        [
+            Pos2::new(r.left() + 2.0, top_y),
+            Pos2::new(r.right() - 2.0, top_y),
+        ],
+        s,
+    );
     painter.line_segment(
         [
             Pos2::new(r.center().x - 2.5, top_y - 2.0),

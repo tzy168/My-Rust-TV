@@ -2,8 +2,9 @@
 
 mod app;
 mod binance;
-mod chart_widget;
+mod chart;
 mod drawing;
+mod logger;
 mod model;
 mod theme;
 mod trade_panel;
@@ -54,6 +55,7 @@ fn setup_fonts(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result<()> {
+    logger::init(model::app_data_dir().join("logs"));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 860.0])

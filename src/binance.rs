@@ -1,5 +1,6 @@
 use crate::model::{Candle, ConnectionStatus, MarketEvent, Timeframe};
 use futures_util::StreamExt;
+use serde::Deserialize;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -13,6 +14,25 @@ use url::Url;
 pub(crate) const REST_BASE: &str = "https://fapi.binance.com";
 pub(crate) const WS_BASE: &str = "wss://fstream.binance.com/ws";
 
+#[derive(Deserialize)]
+struct WsKlineEvent<'a> {
+    e: &'a str,
+    #[serde(borrow)]
+    k: WsKlinePayload<'a>,
+}
+
+#[derive(Deserialize)]
+struct WsKlinePayload<'a> {
+    t: i64,
+    #[serde(rename = "T")]
+    close_time: i64,
+    o: &'a str,
+    h: &'a str,
+    l: &'a str,
+    c: &'a str,
+    v: &'a str,
+}
+
 pub fn parse_rest_klines(body: &str) -> Result<Vec<Candle>, String> {
     let rows: Vec<serde_json::Value> =
         serde_json::from_str(body).map_err(|e| format!("解析 K 线 JSON 失败: {e}"))?;
@@ -25,39 +45,33 @@ pub fn parse_rest_klines(body: &str) -> Result<Vec<Candle>, String> {
             continue;
         }
         let open_time = arr[0].as_i64().ok_or("缺少 open_time")?;
-        let open = parse_f64_val(&arr[1])?;
-        let high = parse_f64_val(&arr[2])?;
-        let low = parse_f64_val(&arr[3])?;
-        let close = parse_f64_val(&arr[4])?;
-        let volume = parse_f64_val(&arr[5])?;
-        let close_time = arr[6].as_i64().unwrap_or(open_time);
         candles.push(Candle {
             open_time,
-            open,
-            high,
-            low,
-            close,
-            volume,
-            close_time,
+            open: parse_f64_val(&arr[1])?,
+            high: parse_f64_val(&arr[2])?,
+            low: parse_f64_val(&arr[3])?,
+            close: parse_f64_val(&arr[4])?,
+            volume: parse_f64_val(&arr[5])?,
+            close_time: arr[6].as_i64().unwrap_or(open_time),
         });
     }
     Ok(candles)
 }
 
 pub fn parse_ws_kline(text: &str) -> Option<Candle> {
-    let val: serde_json::Value = serde_json::from_str(text).ok()?;
-    if val.get("e")?.as_str()? != "kline" {
+    let ev: WsKlineEvent<'_> = serde_json::from_str(text).ok()?;
+    if ev.e != "kline" {
         return None;
     }
-    let k = val.get("k")?;
+    let k = ev.k;
     Some(Candle {
-        open_time: k.get("t")?.as_i64()?,
-        open: parse_f64_val(k.get("o")?).ok()?,
-        high: parse_f64_val(k.get("h")?).ok()?,
-        low: parse_f64_val(k.get("l")?).ok()?,
-        close: parse_f64_val(k.get("c")?).ok()?,
-        volume: parse_f64_val(k.get("v")?).ok()?,
-        close_time: k.get("T")?.as_i64()?,
+        open_time: k.t,
+        open: k.o.parse().ok()?,
+        high: k.h.parse().ok()?,
+        low: k.l.parse().ok()?,
+        close: k.c.parse().ok()?,
+        volume: k.v.parse().ok()?,
+        close_time: k.close_time,
     })
 }
 
@@ -90,17 +104,18 @@ pub(crate) fn build_http_client(proxy_url: &str) -> Result<reqwest::Client, Stri
             reqwest::Proxy::all(&proxy).map_err(|e| format!("代理地址无效 ({proxy}): {e}"))?,
         );
     }
-    builder.build().map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
+    builder
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
 }
 
 async fn fetch_klines(
-    proxy_url: &str,
+    client: &reqwest::Client,
     symbol: &str,
     tf: Timeframe,
     limit: usize,
     end_time: Option<i64>,
 ) -> Result<Vec<Candle>, String> {
-    let client = build_http_client(proxy_url)?;
     let mut url = format!(
         "{REST_BASE}/fapi/v1/klines?symbol={}&interval={}&limit={limit}",
         symbol.to_uppercase(),
@@ -218,6 +233,7 @@ pub struct BinanceFeed {
     rt: Runtime,
     tx: Sender<MarketEvent>,
     rx: Receiver<MarketEvent>,
+    cached_http: Option<(String, reqwest::Client)>,
     current_task: Option<JoinHandle<()>>,
     older_task: Option<JoinHandle<()>>,
     request_id: u64,
@@ -232,11 +248,23 @@ impl BinanceFeed {
             rt,
             tx,
             rx,
+            cached_http: None,
             current_task: None,
             older_task: None,
             request_id: 0,
             loading_older: false,
         }
+    }
+
+    fn http_client(&mut self, proxy_url: &str) -> Result<reqwest::Client, String> {
+        if let Some((cached_proxy, client)) = &self.cached_http {
+            if cached_proxy == proxy_url {
+                return Ok(client.clone());
+            }
+        }
+        let client = build_http_client(proxy_url)?;
+        self.cached_http = Some((proxy_url.to_string(), client.clone()));
+        Ok(client)
     }
 
     pub fn current_request_id(&self) -> u64 {
@@ -251,7 +279,13 @@ impl BinanceFeed {
         self.rx.try_recv().ok()
     }
 
-    pub fn subscribe(&mut self, symbol: String, tf: Timeframe, proxy_url: String, ctx: egui::Context) {
+    pub fn subscribe(
+        &mut self,
+        symbol: String,
+        tf: Timeframe,
+        proxy_url: String,
+        ctx: egui::Context,
+    ) {
         if let Some(handle) = self.current_task.take() {
             handle.abort();
         }
@@ -263,6 +297,19 @@ impl BinanceFeed {
         let req_id = self.request_id;
         let tx = self.tx.clone();
 
+        let client = match self.http_client(&proxy_url) {
+            Ok(c) => c,
+            Err(err) => {
+                crate::log_warn!("行情客户端初始化失败: {err}");
+                let _ = tx.send(MarketEvent::Status {
+                    request_id: req_id,
+                    status: ConnectionStatus::Error(err),
+                });
+                ctx.request_repaint();
+                return;
+            }
+        };
+
         let _ = tx.send(MarketEvent::Status {
             request_id: req_id,
             status: ConnectionStatus::Connecting,
@@ -270,7 +317,7 @@ impl BinanceFeed {
         ctx.request_repaint();
 
         let handle = self.rt.spawn(async move {
-            match fetch_klines(&proxy_url, &symbol, tf, 500, None).await {
+            match fetch_klines(&client, &symbol, tf, 500, None).await {
                 Ok(candles) => {
                     let _ = tx.send(MarketEvent::HistoryLoaded {
                         request_id: req_id,
@@ -280,6 +327,7 @@ impl BinanceFeed {
                     ctx.request_repaint();
                 }
                 Err(err) => {
+                    crate::log_warn!("拉取初始 K 线失败 ({symbol} {}): {err}", tf.as_str());
                     let _ = tx.send(MarketEvent::Status {
                         request_id: req_id,
                         status: ConnectionStatus::Error(err),
@@ -311,6 +359,7 @@ impl BinanceFeed {
                 };
 
                 if let Err(err) = result {
+                    crate::log_warn!("行情 WS 断开 ({symbol}): {err}");
                     let _ = tx.send(MarketEvent::Status {
                         request_id: req_id,
                         status: ConnectionStatus::Error(err),
@@ -342,19 +391,27 @@ impl BinanceFeed {
         if self.loading_older {
             return;
         }
+        let Ok(client) = self.http_client(&proxy_url) else {
+            return;
+        };
         self.loading_older = true;
         let req_id = self.request_id;
         let tx = self.tx.clone();
 
         let handle = self.rt.spawn(async move {
-            if let Ok(candles) = fetch_klines(&proxy_url, &symbol, tf, 500, Some(end_time)).await {
-                let _ = tx.send(MarketEvent::HistoryLoaded {
-                    request_id: req_id,
-                    candles,
-                    prepend: true,
-                });
-                ctx.request_repaint();
-            }
+            let candles = match fetch_klines(&client, &symbol, tf, 500, Some(end_time)).await {
+                Ok(c) => c,
+                Err(err) => {
+                    crate::log_warn!("加载更早历史 K 线失败 ({symbol}): {err}");
+                    Vec::new()
+                }
+            };
+            let _ = tx.send(MarketEvent::HistoryLoaded {
+                request_id: req_id,
+                candles,
+                prepend: true,
+            });
+            ctx.request_repaint();
         });
         self.older_task = Some(handle);
     }

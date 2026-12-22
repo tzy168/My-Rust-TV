@@ -1,4 +1,4 @@
-use crate::model::Candle;
+use crate::model::{visible_candle_slice, Candle};
 use egui::{Pos2, Rect};
 
 const MIN_PRICE: f64 = 1e-9;
@@ -30,25 +30,57 @@ impl Default for Viewport {
 pub struct ChartTransform {
     pub rect: Rect,
     pub viewport: Viewport,
+    inv_t_span: f64,
+    p_lo_mapped: f64,
+    p_span_mapped: f64,
+    inv_p_span: f64,
 }
 
 impl ChartTransform {
     pub fn new(rect: Rect, viewport: Viewport) -> Self {
-        Self { rect, viewport }
+        let mut tf = Self {
+            rect,
+            viewport,
+            inv_t_span: 1.0,
+            p_lo_mapped: 0.0,
+            p_span_mapped: 1.0,
+            inv_p_span: 1.0,
+        };
+        tf.refresh_cache();
+        tf
     }
 
+    #[inline]
+    fn refresh_cache(&mut self) {
+        self.inv_t_span = 1.0 / (self.viewport.t_max - self.viewport.t_min).max(1.0);
+        let lo = self.map_p(self.viewport.p_min);
+        let hi = self.map_p(self.viewport.p_max);
+        let span = (hi - lo).max(1e-12);
+        self.p_lo_mapped = lo;
+        self.p_span_mapped = span;
+        self.inv_p_span = 1.0 / span;
+    }
+
+    #[inline]
+    pub fn set_log_scale(&mut self, log_scale: bool) {
+        self.viewport.log_scale = log_scale;
+        self.refresh_cache();
+    }
+
+    #[inline]
     pub fn time_to_x(&self, ts_ms: f64) -> f32 {
-        let span = (self.viewport.t_max - self.viewport.t_min).max(1.0);
-        let norm = (ts_ms - self.viewport.t_min) / span;
+        let norm = (ts_ms - self.viewport.t_min) * self.inv_t_span;
         self.rect.left() + (norm as f32) * self.rect.width()
     }
 
+    #[inline]
     pub fn x_to_time(&self, x: f32) -> f64 {
         let w = self.rect.width().max(1.0) as f64;
         let norm = (x - self.rect.left()) as f64 / w;
         self.viewport.t_min + norm * (self.viewport.t_max - self.viewport.t_min)
     }
 
+    #[inline]
     fn map_p(&self, price: f64) -> f64 {
         if self.viewport.log_scale {
             price.max(MIN_PRICE).ln()
@@ -57,6 +89,7 @@ impl ChartTransform {
         }
     }
 
+    #[inline]
     fn unmap_p(&self, mapped: f64) -> f64 {
         if self.viewport.log_scale {
             mapped.exp()
@@ -65,22 +98,20 @@ impl ChartTransform {
         }
     }
 
+    #[inline]
     pub fn price_to_y(&self, price: f64) -> f32 {
-        let lo = self.map_p(self.viewport.p_min);
-        let hi = self.map_p(self.viewport.p_max);
-        let span = (hi - lo).max(1e-12);
-        let norm = (self.map_p(price) - lo) / span;
+        let norm = (self.map_p(price) - self.p_lo_mapped) * self.inv_p_span;
         self.rect.bottom() - (norm as f32) * self.rect.height()
     }
 
+    #[inline]
     pub fn y_to_price(&self, y: f32) -> f64 {
         let h = self.rect.height().max(1.0) as f64;
         let norm = (self.rect.bottom() - y) as f64 / h;
-        let lo = self.map_p(self.viewport.p_min);
-        let hi = self.map_p(self.viewport.p_max);
-        self.unmap_p(lo + norm * (hi - lo))
+        self.unmap_p(self.p_lo_mapped + norm * self.p_span_mapped)
     }
 
+    #[inline]
     pub fn data_to_screen(&self, ts_ms: i64, price: f64) -> Pos2 {
         Pos2::new(self.time_to_x(ts_ms as f64), self.price_to_y(price))
     }
@@ -94,20 +125,20 @@ impl ChartTransform {
         let ratio = ((anchor_x - self.rect.left()) / self.rect.width().max(1.0)) as f64;
         self.viewport.t_min = anchor_t - ratio * new_span;
         self.viewport.t_max = self.viewport.t_min + new_span;
+        self.refresh_cache();
     }
 
     pub fn zoom_y(&mut self, anchor_y: f32, factor: f64) {
         self.viewport.auto_fit_y = false;
         let anchor_p = self.map_p(self.y_to_price(anchor_y));
-        let lo = self.map_p(self.viewport.p_min);
-        let hi = self.map_p(self.viewport.p_max);
-        let span = (hi - lo).max(1e-9);
+        let span = self.p_span_mapped.max(1e-9);
         let new_span = (span * factor).max(1e-9);
         let ratio = ((self.rect.bottom() - anchor_y) / self.rect.height().max(1.0)) as f64;
         let new_lo = anchor_p - ratio * new_span;
         let new_hi = new_lo + new_span;
         self.viewport.p_min = self.unmap_p(new_lo).max(MIN_PRICE);
         self.viewport.p_max = self.unmap_p(new_hi).max(self.viewport.p_min + MIN_PRICE);
+        self.refresh_cache();
     }
 
     pub fn pan(&mut self, dx: f32, dy: f32) {
@@ -118,11 +149,9 @@ impl ChartTransform {
 
         if !self.viewport.auto_fit_y {
             let h = self.rect.height().max(1.0) as f64;
-            let lo = self.map_p(self.viewport.p_min);
-            let hi = self.map_p(self.viewport.p_max);
-            let dp = (dy as f64 / h) * (hi - lo);
-            let new_lo = lo + dp;
-            let new_hi = hi + dp;
+            let dp = (dy as f64 / h) * self.p_span_mapped;
+            let new_lo = self.p_lo_mapped + dp;
+            let new_hi = self.p_lo_mapped + self.p_span_mapped + dp;
             let p_min = self.unmap_p(new_lo);
             let p_max = self.unmap_p(new_hi);
             if p_min > MIN_PRICE && p_max > p_min {
@@ -130,26 +159,25 @@ impl ChartTransform {
                 self.viewport.p_max = p_max;
             }
         }
+        self.refresh_cache();
     }
 
     pub fn fit_y_to_candles(&mut self, candles: &[Candle]) {
-        let mut lo = f64::INFINITY;
-        let mut hi = f64::NEG_INFINITY;
-        for c in candles {
-            let t = c.open_time as f64;
-            if t >= self.viewport.t_min && t <= self.viewport.t_max {
+        let visible = visible_candle_slice(candles, self.viewport.t_min, self.viewport.t_max);
+        let (mut lo, mut hi) = if visible.is_empty() {
+            match candles.last() {
+                Some(last) => (last.low, last.high),
+                None => return,
+            }
+        } else {
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for c in visible {
                 lo = lo.min(c.low);
                 hi = hi.max(c.high);
             }
-        }
-        if !lo.is_finite() || !hi.is_finite() {
-            if let Some(last) = candles.last() {
-                lo = last.low;
-                hi = last.high;
-            } else {
-                return;
-            }
-        }
+            (lo, hi)
+        };
         if (hi - lo).abs() < 1e-9 {
             let pad = (hi * 0.01).max(1e-4);
             lo -= pad;
@@ -166,13 +194,14 @@ impl ChartTransform {
             self.viewport.p_min = (lo - span * 0.22).max(MIN_PRICE);
             self.viewport.p_max = hi + span * 0.08;
         }
+        self.refresh_cache();
     }
 
     pub fn reset_view(&mut self, candles: &[Candle], interval_ms: i64) {
-        if candles.is_empty() {
+        let Some(last) = candles.last() else {
             return;
-        }
-        let last_ts = candles.last().unwrap().open_time as f64;
+        };
+        let last_ts = last.open_time as f64;
         let bars = candles.len().min(120) as f64;
         let step = interval_ms as f64;
         self.viewport.t_min = last_ts - bars * step;

@@ -168,9 +168,7 @@ pub fn app_data_dir() -> PathBuf {
     #[cfg(not(any(windows, target_os = "macos")))]
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share"))
-        })
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
         .unwrap_or_else(|| PathBuf::from("."));
 
     let dir = base.join("My-Rust-TV");
@@ -179,8 +177,21 @@ pub fn app_data_dir() -> PathBuf {
 }
 
 pub fn load_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    let content = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&content).ok()
+    let content = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            crate::log_warn!("读取 JSON 失败 ({}): {e}", path.display());
+            return None;
+        }
+    };
+    match serde_json::from_str(&content) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            crate::log_warn!("解析 JSON 失败 ({}): {e}", path.display());
+            None
+        }
+    }
 }
 
 pub fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
@@ -188,7 +199,56 @@ pub fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let content = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    std::fs::write(path, content).map_err(|e| e.to_string())
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("data"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    if let Err(e) = std::fs::write(&tmp_path, content) {
+        crate::log_warn!("写入临时文件失败 ({}): {e}", tmp_path.display());
+        return Err(e.to_string());
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        crate::log_warn!("原子替换文件失败 ({}): {e}", path.display());
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+pub fn visible_candle_slice(candles: &[Candle], t_min: f64, t_max: f64) -> &[Candle] {
+    if candles.is_empty() || t_min > t_max {
+        return &[];
+    }
+    let lo = t_min.floor() as i64;
+    let hi = t_max.ceil() as i64;
+    let start = candles.partition_point(|c| c.open_time < lo);
+    let end = candles.partition_point(|c| c.open_time <= hi);
+    if start < end {
+        &candles[start..end]
+    } else {
+        &[]
+    }
+}
+
+pub fn find_nearest_candle(candles: &[Candle], ts_ms: i64) -> Option<Candle> {
+    if candles.is_empty() {
+        return None;
+    }
+    let idx = match candles.binary_search_by_key(&ts_ms, |c| c.open_time) {
+        Ok(i) => i,
+        Err(0) => 0,
+        Err(i) if i >= candles.len() => candles.len() - 1,
+        Err(i) => {
+            if (candles[i].open_time - ts_ms).abs() < (ts_ms - candles[i - 1].open_time).abs() {
+                i
+            } else {
+                i - 1
+            }
+        }
+    };
+    Some(candles[idx])
 }
 
 pub fn upsert_candle(candles: &mut Vec<Candle>, incoming: Candle) {
@@ -273,7 +333,10 @@ mod tests {
         upsert_candle(&mut candles, make_candle(4000, 105.0));
         assert_eq!(candles.len(), 3);
 
-        merge_older_candles(&mut candles, vec![make_candle(1000, 99.0), make_candle(2000, 100.0)]);
+        merge_older_candles(
+            &mut candles,
+            vec![make_candle(1000, 99.0), make_candle(2000, 100.0)],
+        );
         assert_eq!(candles.len(), 4);
         assert_eq!(candles[0].open_time, 1000);
         assert_eq!(candles[3].open_time, 4000);
@@ -311,5 +374,39 @@ mod tests {
     fn test_app_data_dir_ends_with_app_name() {
         let dir = app_data_dir();
         assert!(dir.ends_with("My-Rust-TV"));
+    }
+
+    #[test]
+    fn test_visible_slice_and_nearest_candle() {
+        let candles = vec![
+            make_candle(1000, 10.0),
+            make_candle(2000, 20.0),
+            make_candle(3000, 30.0),
+            make_candle(4000, 40.0),
+        ];
+        let vis = visible_candle_slice(&candles, 1500.0, 3500.0);
+        assert_eq!(vis.len(), 2);
+        assert_eq!(vis[0].open_time, 2000);
+        assert_eq!(vis[1].open_time, 3000);
+
+        assert_eq!(find_nearest_candle(&candles, 2400).unwrap().open_time, 2000);
+        assert_eq!(find_nearest_candle(&candles, 2600).unwrap().open_time, 3000);
+    }
+
+    #[test]
+    fn test_atomic_save_json_overwrites_cleanly() {
+        let path = std::env::temp_dir().join(format!(
+            "my_rust_tv_atomic_test_{}.json",
+            std::process::id()
+        ));
+        save_json(&path, &AppConfig::default()).expect("first write");
+        let updated = AppConfig {
+            symbol: "SOLUSDT".to_string(),
+            ..AppConfig::default()
+        };
+        save_json(&path, &updated).expect("atomic overwrite");
+        let loaded: AppConfig = load_json(&path).expect("reload");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.symbol, "SOLUSDT");
     }
 }

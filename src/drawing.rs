@@ -1,7 +1,8 @@
-use crate::model::{load_json, save_json, Candle, Timeframe};
+use crate::model::{find_nearest_candle, load_json, save_json, Candle, Timeframe};
 use crate::transform::ChartTransform;
 use egui::{Color32, Pos2};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::path::Path;
 
 const MAX_UNDO: usize = 50;
@@ -44,12 +45,7 @@ impl Default for DrawingStyle {
 
 impl DrawingStyle {
     pub fn color32(&self) -> Color32 {
-        Color32::from_rgba_unmultiplied(
-            self.color[0],
-            self.color[1],
-            self.color[2],
-            self.color[3],
-        )
+        Color32::from_rgba_unmultiplied(self.color[0], self.color[1], self.color[2], self.color[3])
     }
 
     pub fn fill32(&self) -> Color32 {
@@ -115,42 +111,43 @@ pub struct PositionMetrics {
 }
 
 pub fn calc_position_metrics(
-    is_long: bool,
+    _is_long: bool,
     entry: f64,
     stop: f64,
     target: f64,
     risk_usdt: f64,
 ) -> PositionMetrics {
-    let risk_dist = if is_long {
-        (entry - stop).abs()
-    } else {
-        (stop - entry).abs()
-    };
-    let reward_dist = if is_long {
-        (target - entry).abs()
-    } else {
-        (entry - target).abs()
-    };
+    let risk_dist = (entry - stop).abs();
+    let reward_dist = (target - entry).abs();
     let entry_safe = entry.abs().max(1e-9);
     let stop_pct = (risk_dist / entry_safe) * 100.0;
     let target_pct = (reward_dist / entry_safe) * 100.0;
-    let rr_ratio = if risk_dist > 1e-12 {
-        reward_dist / risk_dist
+    let (rr_ratio, position_usdt) = if risk_dist > 1e-12 {
+        (
+            reward_dist / risk_dist,
+            risk_usdt / (risk_dist / entry_safe),
+        )
     } else {
-        0.0
+        (0.0, 0.0)
     };
-    let position_usdt = if risk_dist > 1e-12 {
-        risk_usdt / (risk_dist / entry_safe)
-    } else {
-        0.0
-    };
-    let qty = position_usdt / entry_safe;
     PositionMetrics {
         rr_ratio,
         stop_pct,
         target_pct,
         position_usdt,
-        qty,
+        qty: position_usdt / entry_safe,
+    }
+}
+
+pub struct DrawingHandles {
+    pts: [Pos2; 4],
+    len: usize,
+}
+
+impl DrawingHandles {
+    #[inline]
+    pub fn as_slice(&self) -> &[Pos2] {
+        &self.pts[..self.len]
     }
 }
 
@@ -159,21 +156,22 @@ impl Drawing {
         self.symbol.eq_ignore_ascii_case(symbol) && (self.visible_tfs & tf.bit()) != 0
     }
 
-    pub fn handles(&self, transform: &ChartTransform) -> Vec<Pos2> {
-        match &self.kind {
+    pub fn handles(&self, transform: &ChartTransform) -> DrawingHandles {
+        let mut pts = [Pos2::ZERO; 4];
+        let len = match &self.kind {
             DrawingKind::HorizontalLine { price, start_ts_ms } => {
                 let y = transform.price_to_y(*price);
-                let x = match start_ts_ms {
-                    Some(ts) => transform.time_to_x(*ts as f64),
-                    None => transform.rect.center().x,
-                };
-                vec![Pos2::new(x, y)]
+                let x = start_ts_ms
+                    .map(|ts| transform.time_to_x(ts as f64))
+                    .unwrap_or_else(|| transform.rect.center().x);
+                pts[0] = Pos2::new(x, y);
+                1
             }
-            DrawingKind::TrendLine { start, end, .. } | DrawingKind::Rectangle { start, end, .. } => {
-                vec![
-                    transform.data_to_screen(start.ts_ms, start.price),
-                    transform.data_to_screen(end.ts_ms, end.price),
-                ]
+            DrawingKind::TrendLine { start, end, .. }
+            | DrawingKind::Rectangle { start, end, .. } => {
+                pts[0] = transform.data_to_screen(start.ts_ms, start.price);
+                pts[1] = transform.data_to_screen(end.ts_ms, end.price);
+                2
             }
             DrawingKind::PositionBox {
                 entry,
@@ -186,23 +184,21 @@ impl Drawing {
                 let x1 = transform.time_to_x(*end_ts_ms as f64);
                 let xm = (x0 + x1) * 0.5;
                 let y_entry = transform.price_to_y(entry.price);
-                let y_tp = transform.price_to_y(*target_price);
-                let y_sl = transform.price_to_y(*stop_price);
-                vec![
-                    Pos2::new(x0, y_entry),
-                    Pos2::new(xm, y_tp),
-                    Pos2::new(xm, y_sl),
-                    Pos2::new(x1, y_entry),
-                ]
+                pts[0] = Pos2::new(x0, y_entry);
+                pts[1] = Pos2::new(xm, transform.price_to_y(*target_price));
+                pts[2] = Pos2::new(xm, transform.price_to_y(*stop_price));
+                pts[3] = Pos2::new(x1, y_entry);
+                4
             }
-        }
+        };
+        DrawingHandles { pts, len }
     }
 
     pub fn hit_test(&self, pos: Pos2, transform: &ChartTransform) -> Option<HitPart> {
         const HANDLE_R: f32 = 8.5;
         const LINE_R: f32 = 6.5;
 
-        for (idx, h) in self.handles(transform).into_iter().enumerate() {
+        for (idx, &h) in self.handles(transform).as_slice().iter().enumerate() {
             if pos.distance(h) <= HANDLE_R {
                 return Some(HitPart::Handle(idx));
             }
@@ -251,17 +247,12 @@ impl Drawing {
             } => {
                 let x0 = transform.time_to_x(entry.ts_ms as f64);
                 let x1 = transform.time_to_x(*end_ts_ms as f64);
-                let y_min = transform
-                    .price_to_y(*target_price)
-                    .min(transform.price_to_y(*stop_price))
-                    .min(transform.price_to_y(entry.price));
-                let y_max = transform
-                    .price_to_y(*target_price)
-                    .max(transform.price_to_y(*stop_price))
-                    .max(transform.price_to_y(entry.price));
+                let y_tp = transform.price_to_y(*target_price);
+                let y_sl = transform.price_to_y(*stop_price);
+                let y_en = transform.price_to_y(entry.price);
                 let rect = egui::Rect::from_min_max(
-                    Pos2::new(x0.min(x1), y_min),
-                    Pos2::new(x0.max(x1), y_max),
+                    Pos2::new(x0.min(x1), y_tp.min(y_sl).min(y_en)),
+                    Pos2::new(x0.max(x1), y_tp.max(y_sl).max(y_en)),
                 )
                 .expand(4.0);
                 if rect.contains(pos) {
@@ -321,7 +312,13 @@ impl Drawing {
         }
     }
 
-    pub fn translate(&mut self, delta_ts_ms: i64, start_price: f64, cur_price: f64, log_scale: bool) {
+    pub fn translate(
+        &mut self,
+        delta_ts_ms: i64,
+        start_price: f64,
+        cur_price: f64,
+        log_scale: bool,
+    ) {
         let shift_price = |p: f64| -> f64 {
             if log_scale {
                 let ratio = cur_price.max(1e-9) / start_price.max(1e-9);
@@ -338,7 +335,8 @@ impl Drawing {
                     *ts += delta_ts_ms;
                 }
             }
-            DrawingKind::TrendLine { start, end, .. } | DrawingKind::Rectangle { start, end, .. } => {
+            DrawingKind::TrendLine { start, end, .. }
+            | DrawingKind::Rectangle { start, end, .. } => {
                 start.ts_ms += delta_ts_ms;
                 start.price = shift_price(start.price);
                 end.ts_ms += delta_ts_ms;
@@ -361,24 +359,27 @@ impl Drawing {
     }
 }
 
-pub fn point_to_segment_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+fn point_to_line_dist(p: Pos2, a: Pos2, b: Pos2, ray: bool) -> f32 {
     let ab = b - a;
     let len_sq = ab.length_sq();
     if len_sq < 1e-6 {
         return p.distance(a);
     }
-    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    let raw_t = (p - a).dot(ab) / len_sq;
+    let t = if ray {
+        raw_t.max(0.0)
+    } else {
+        raw_t.clamp(0.0, 1.0)
+    };
     p.distance(a + ab * t)
 }
 
+pub fn point_to_segment_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    point_to_line_dist(p, a, b, false)
+}
+
 pub fn point_to_ray_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
-    let ab = b - a;
-    let len_sq = ab.length_sq();
-    if len_sq < 1e-6 {
-        return p.distance(a);
-    }
-    let t = ((p - a).dot(ab) / len_sq).max(0.0);
-    p.distance(a + ab * t)
+    point_to_line_dist(p, a, b, true)
 }
 
 pub fn snap_to_ohlc(
@@ -388,35 +389,17 @@ pub fn snap_to_ohlc(
     interval_ms: i64,
     max_px_dist: f32,
 ) -> Option<(Anchor, Pos2)> {
-    if candles.is_empty() {
-        return None;
-    }
     let ts = transform.x_to_time(cursor.x) as i64;
-    let idx = match candles.binary_search_by_key(&ts, |c| c.open_time) {
-        Ok(i) => i,
-        Err(i) => {
-            if i == 0 {
-                0
-            } else if i >= candles.len() {
-                candles.len() - 1
-            } else if (candles[i].open_time - ts).abs() < (ts - candles[i - 1].open_time).abs() {
-                i
-            } else {
-                i - 1
-            }
-        }
-    };
-    let c = candles[idx];
+    let c = find_nearest_candle(candles, ts)?;
     if (c.open_time - ts).abs() > interval_ms * 2 {
         return None;
     }
     let x = transform.time_to_x(c.open_time as f64);
-    let prices = [c.open, c.high, c.low, c.close];
     let mut best: Option<(f64, Pos2, f32)> = None;
-    for p in prices {
+    for p in [c.open, c.high, c.low, c.close] {
         let pos = Pos2::new(x, transform.price_to_y(p));
         let dist = cursor.distance(pos);
-        if dist <= max_px_dist && best.map_or(true, |b| dist < b.2) {
+        if dist <= max_px_dist && best.is_none_or(|b| dist < b.2) {
             best = Some((p, pos, dist));
         }
     }
@@ -435,7 +418,7 @@ pub fn snap_to_ohlc(
 pub struct DrawingStore {
     pub items: Vec<Drawing>,
     next_id: u64,
-    undo_stack: Vec<Vec<Drawing>>,
+    undo_stack: VecDeque<Vec<Drawing>>,
     redo_stack: Vec<Vec<Drawing>>,
 }
 
@@ -446,7 +429,7 @@ impl DrawingStore {
         Self {
             items,
             next_id,
-            undo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
         }
     }
@@ -456,9 +439,9 @@ impl DrawingStore {
     }
 
     pub fn push_undo_snapshot(&mut self) {
-        self.undo_stack.push(self.items.clone());
+        self.undo_stack.push_back(self.items.clone());
         if self.undo_stack.len() > MAX_UNDO {
-            self.undo_stack.remove(0);
+            self.undo_stack.pop_front();
         }
         self.redo_stack.clear();
     }
@@ -472,7 +455,7 @@ impl DrawingStore {
     }
 
     pub fn undo(&mut self) -> bool {
-        if let Some(prev) = self.undo_stack.pop() {
+        if let Some(prev) = self.undo_stack.pop_back() {
             self.redo_stack.push(self.items.clone());
             self.items = prev;
             true
@@ -483,7 +466,7 @@ impl DrawingStore {
 
     pub fn redo(&mut self) -> bool {
         if let Some(next) = self.redo_stack.pop() {
-            self.undo_stack.push(self.items.clone());
+            self.undo_stack.push_back(self.items.clone());
             self.items = next;
             true
         } else {
@@ -587,7 +570,10 @@ mod tests {
             note: String::new(),
         };
         let y = tf.price_to_y(150.0);
-        assert_eq!(hline.hit_test(Pos2::new(200.0, y + 2.0), &tf), Some(HitPart::Body));
+        assert_eq!(
+            hline.hit_test(Pos2::new(200.0, y + 2.0), &tf),
+            Some(HitPart::Body)
+        );
         assert_eq!(hline.hit_test(Pos2::new(200.0, y + 30.0), &tf), None);
 
         let candles = vec![Candle {
