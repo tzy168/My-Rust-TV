@@ -631,13 +631,15 @@ impl MyRustTvApp {
                 ui.painter().rect_filled(
                     screen,
                     0.0,
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 90),
                 );
                 if resp.clicked() {
                     close = true;
                 }
             });
 
+        let sym_w = 440.0_f32;
+        let sym_h = 380.0_f32;
         egui::Window::new("品种搜索")
             .id(egui::Id::new("symbol_search_window"))
             .order(egui::Order::Foreground)
@@ -645,7 +647,7 @@ impl MyRustTvApp {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 96.0))
-            .fixed_size(Vec2::new(420.0, 380.0))
+            .fixed_size(Vec2::new(sym_w, sym_h))
             .frame(
                 Frame::none()
                     .fill(palette.panel_bg)
@@ -654,66 +656,75 @@ impl MyRustTvApp {
                     .inner_margin(Margin::same(0.0)),
             )
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                ui.set_min_size(Vec2::new(sym_w, sym_h));
+                ui.set_max_size(Vec2::new(sym_w, sym_h));
+
                 // Header
                 Frame::none()
                     .inner_margin(Margin::symmetric(16.0, 12.0))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("品种搜索")
-                                    .size(14.5)
-                                    .strong()
-                                    .color(palette.text_primary),
+                        ui.vertical(|ui| {
+                            ui.set_width(sym_w - 32.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("品种搜索")
+                                        .size(14.5)
+                                        .strong()
+                                        .color(palette.text_primary),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if top_icon_button(ui, false, "关闭 (Esc)", palette, draw_close_icon)
+                                            .clicked()
+                                        {
+                                            close = true;
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(8.0);
+                            let resp = tv_input_field(
+                                ui,
+                                "symbol_modal_input",
+                                &mut self.symbol_input,
+                                "输入合约代码，如 BTCUSDT、PEPEUSDT，按回车跳转…",
+                                false,
+                                true,
+                                palette,
                             );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if top_icon_button(ui, false, "关闭 (Esc)", palette, draw_close_icon)
-                                        .clicked()
-                                    {
-                                        close = true;
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(8.0);
-                        let resp = tv_input_field(
-                            ui,
-                            "symbol_modal_input",
-                            &mut self.symbol_input,
-                            "输入合约代码，如 BTCUSDT、PEPEUSDT，按回车跳转…",
-                            false,
-                            true,
-                            palette,
-                        );
-                        if self.focus_symbol_input {
-                            resp.request_focus();
-                            self.focus_symbol_input = false;
-                        }
-                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            let mut sym = self.symbol_input.trim().to_uppercase();
-                            if !sym.is_empty() {
-                                if !sym.ends_with("USDT") && !sym.ends_with("USDC") {
-                                    sym.push_str("USDT");
-                                }
-                                chosen = Some(sym);
+                            if self.focus_symbol_input {
+                                resp.request_focus();
+                                self.focus_symbol_input = false;
                             }
-                        }
+                            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                let mut sym = self.symbol_input.trim().to_uppercase();
+                                if !sym.is_empty() {
+                                    if !sym.ends_with("USDT") && !sym.ends_with("USDC") {
+                                        sym.push_str("USDT");
+                                    }
+                                    chosen = Some(sym);
+                                }
+                            }
+                        });
                     });
 
-                let sep_y = ui.cursor().top();
-                let wr = ui.max_rect();
-                ui.painter().line_segment(
-                    [Pos2::new(wr.left(), sep_y), Pos2::new(wr.right(), sep_y)],
-                    Stroke::new(1.0_f32, palette.border),
-                );
+                let (hdiv, _) = ui.allocate_exact_size(Vec2::new(sym_w, 1.0), Sense::hover());
+                ui.painter().rect_filled(hdiv, 0.0, palette.border);
 
                 // Filtered preset list
                 let query = self.symbol_input.trim().to_uppercase();
                 Frame::none()
                     .inner_margin(Margin::symmetric(8.0, 8.0))
                     .show(ui, |ui| {
-                        egui::ScrollArea::vertical().max_height(265.0).show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(sym_w - 16.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("symbol_list_scroll")
+                                .max_height(sym_h - 108.0)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             let mut matched_any = false;
                             for (sym, desc) in PRESET_SYMBOLS {
@@ -789,6 +800,7 @@ impl MyRustTvApp {
                             }
                         });
                     });
+                });
             });
 
         if let Some(sym) = chosen {
@@ -822,7 +834,7 @@ impl MyRustTvApp {
                 ui.painter().rect_filled(
                     screen,
                     0.0,
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 90),
                 );
                 if resp.clicked() {
                     close = true;
@@ -831,6 +843,12 @@ impl MyRustTvApp {
 
         let mut api_action = None;
         let mut cfg_dirty = false;
+        let modal_w = 620.0_f32;
+        let modal_h = 440.0_f32;
+        let header_h = 46.0_f32;
+        let sidebar_w = 152.0_f32;
+        let body_h = modal_h - header_h - 1.0;
+        let content_w = modal_w - sidebar_w - 1.0;
 
         egui::Window::new("设置")
             .id(egui::Id::new("unified_settings_window"))
@@ -839,7 +857,7 @@ impl MyRustTvApp {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(560.0, 390.0))
+            .fixed_size(Vec2::new(modal_w, modal_h))
             .frame(
                 Frame::none()
                     .fill(palette.panel_bg)
@@ -848,323 +866,368 @@ impl MyRustTvApp {
                     .inner_margin(Margin::same(0.0)),
             )
             .show(ctx, |ui| {
-                // Header
-                Frame::none()
-                    .inner_margin(Margin::symmetric(16.0, 12.0))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("设置")
-                                    .size(14.5)
-                                    .strong()
-                                    .color(palette.text_primary),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if top_icon_button(ui, false, "关闭 (Esc)", palette, draw_close_icon)
-                                        .clicked()
-                                    {
-                                        close = true;
-                                    }
-                                },
-                            );
-                        });
-                    });
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                ui.set_min_size(Vec2::new(modal_w, modal_h));
+                ui.set_max_size(Vec2::new(modal_w, modal_h));
 
-                let hdr_y = ui.cursor().top();
-                let wr = ui.max_rect();
-                ui.painter().line_segment(
-                    [Pos2::new(wr.left(), hdr_y), Pos2::new(wr.right(), hdr_y)],
-                    Stroke::new(1.0_f32, palette.border),
+                // Header bar
+                ui.allocate_ui_with_layout(
+                    Vec2::new(modal_w, header_h),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add_space(18.0);
+                        ui.label(
+                            RichText::new("设置")
+                                .size(15.0)
+                                .strong()
+                                .color(palette.text_primary),
+                        );
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.add_space(12.0);
+                                if top_icon_button(ui, false, "关闭 (Esc)", palette, draw_close_icon)
+                                    .clicked()
+                                {
+                                    close = true;
+                                }
+                            },
+                        );
+                    },
                 );
 
-                // Two-column body: left category sidebar + right settings panel
+                // Horizontal divider
+                let (hdiv, _) = ui.allocate_exact_size(Vec2::new(modal_w, 1.0), Sense::hover());
+                ui.painter().rect_filled(hdiv, 0.0, palette.border);
+
+                // Two-column body with explicit vertical layouts inside both columns
                 ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    // Sidebar
-                    Frame::none()
-                        .inner_margin(Margin::symmetric(8.0, 10.0))
-                        .show(ui, |ui| {
-                            ui.set_width(136.0);
-                            ui.set_min_height(318.0);
-                            ui.spacing_mut().item_spacing.y = 4.0;
-                            for (tab, label) in [
-                                (SettingsTab::Chart, "图表与外观"),
-                                (SettingsTab::Network, "网络与代理"),
-                                (SettingsTab::Api, "实盘 API 与风控"),
-                            ] {
-                                let selected = self.settings_tab == tab;
-                                let (rr, rresp) = ui.allocate_exact_size(
-                                    Vec2::new(136.0, 32.0),
-                                    Sense::click(),
-                                );
-                                if ui.is_rect_visible(rr) {
-                                    let bg = if selected {
-                                        palette.active_fill
-                                    } else if rresp.hovered() {
-                                        palette.hover_bg
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    };
-                                    if bg != Color32::TRANSPARENT {
-                                        ui.painter().rect_filled(rr, Rounding::same(4.0), bg);
-                                    }
-                                    ui.painter().text(
-                                        Pos2::new(rr.left() + 12.0, rr.center().y),
-                                        egui::Align2::LEFT_CENTER,
-                                        label,
-                                        egui::FontId::proportional(12.5),
-                                        if selected {
-                                            palette.active_text
-                                        } else if rresp.hovered() {
-                                            palette.text_primary
-                                        } else {
-                                            palette.text_secondary
-                                        },
-                                    );
-                                }
-                                if rresp.hovered() {
-                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                if rresp.clicked() {
-                                    self.settings_tab = tab;
-                                }
-                            }
-                        });
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-                    // Vertical divider
-                    let div_x = ui.cursor().left();
-                    ui.painter().line_segment(
-                        [Pos2::new(div_x, hdr_y), Pos2::new(div_x, wr.bottom())],
-                        Stroke::new(1.0_f32, palette.border),
-                    );
-
-                    // Content area
-                    Frame::none()
-                        .inner_margin(Margin::symmetric(18.0, 14.0))
-                        .show(ui, |ui| {
-                            ui.set_width(370.0);
-                            match self.settings_tab {
-                                SettingsTab::Chart => {
-                                    ui.label(
-                                        RichText::new("外观与主题")
-                                            .size(12.0)
-                                            .strong()
-                                            .color(palette.text_primary),
-                                    );
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("界面主题")
-                                                .size(12.0)
-                                                .color(palette.text_secondary),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if pill_button(
-                                                    ui,
-                                                    "白天",
-                                                    self.config.theme == ThemeMode::Light,
-                                                    palette,
-                                                )
-                                                .clicked()
-                                                {
-                                                    self.config.theme = ThemeMode::Light;
-                                                    cfg_dirty = true;
+                    // Left sidebar
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(sidebar_w, body_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            Frame::none()
+                                .inner_margin(Margin::symmetric(8.0, 10.0))
+                                .show(ui, |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 4.0;
+                                        let item_w = sidebar_w - 16.0;
+                                        for (tab, label) in [
+                                            (SettingsTab::Chart, "图表与外观"),
+                                            (SettingsTab::Network, "网络与代理"),
+                                            (SettingsTab::Api, "实盘 API 与风控"),
+                                        ] {
+                                            let selected = self.settings_tab == tab;
+                                            let (rr, rresp) = ui.allocate_exact_size(
+                                                Vec2::new(item_w, 34.0),
+                                                Sense::click(),
+                                            );
+                                            if ui.is_rect_visible(rr) {
+                                                let bg = if selected {
+                                                    palette.active_fill
+                                                } else if rresp.hovered() {
+                                                    palette.hover_bg
+                                                } else {
+                                                    Color32::TRANSPARENT
+                                                };
+                                                if bg != Color32::TRANSPARENT {
+                                                    ui.painter().rect_filled(rr, Rounding::same(4.0), bg);
                                                 }
-                                                if pill_button(
-                                                    ui,
-                                                    "夜晚",
-                                                    self.config.theme == ThemeMode::Dark,
-                                                    palette,
-                                                )
-                                                .clicked()
-                                                {
-                                                    self.config.theme = ThemeMode::Dark;
-                                                    cfg_dirty = true;
+                                                if selected {
+                                                    let bar = Rect::from_min_max(
+                                                        Pos2::new(rr.left(), rr.top() + 7.0),
+                                                        Pos2::new(rr.left() + 3.0, rr.bottom() - 7.0),
+                                                    );
+                                                    ui.painter().rect_filled(bar, Rounding::same(1.5), palette.accent);
                                                 }
-                                            },
-                                        );
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("K 线样式")
-                                                .size(12.0)
-                                                .color(palette.text_secondary),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if pill_button(
-                                                    ui,
-                                                    "空心",
-                                                    self.config.candle_style == CandleStyle::Hollow,
-                                                    palette,
-                                                )
-                                                .clicked()
-                                                {
-                                                    self.config.candle_style = CandleStyle::Hollow;
-                                                    cfg_dirty = true;
-                                                }
-                                                if pill_button(
-                                                    ui,
-                                                    "实心",
-                                                    self.config.candle_style == CandleStyle::Solid,
-                                                    palette,
-                                                )
-                                                .clicked()
-                                                {
-                                                    self.config.candle_style = CandleStyle::Solid;
-                                                    cfg_dirty = true;
-                                                }
-                                            },
-                                        );
-                                    });
-
-                                    ui.add_space(8.0);
-                                    ui.separator();
-                                    ui.add_space(8.0);
-                                    ui.label(
-                                        RichText::new("坐标与画线")
-                                            .size(12.0)
-                                            .strong()
-                                            .color(palette.text_primary),
-                                    );
-                                    ui.add_space(4.0);
-                                    if ui
-                                        .checkbox(
-                                            &mut self.viewport.auto_fit_y,
-                                            RichText::new("价格轴自动缩放 (Auto)")
-                                                .size(12.0)
-                                                .color(palette.text_primary),
-                                        )
-                                        .changed()
-                                        && self.viewport.auto_fit_y
-                                    {
-                                        self.need_reset_view = true;
-                                    }
-                                    if ui
-                                        .checkbox(
-                                            &mut self.viewport.log_scale,
-                                            RichText::new("对数坐标 (Log / 快捷键 L)")
-                                                .size(12.0)
-                                                .color(palette.text_primary),
-                                        )
-                                        .changed()
-                                    {
-                                        self.config.log_scale = self.viewport.log_scale;
-                                        cfg_dirty = true;
-                                    }
-                                    if ui
-                                        .checkbox(
-                                            &mut self.config.magnet_enabled,
-                                            RichText::new("OHLC 磁吸 (快捷键 M)")
-                                                .size(12.0)
-                                                .color(palette.text_primary),
-                                        )
-                                        .changed()
-                                    {
-                                        cfg_dirty = true;
-                                    }
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("仓位盒默认单笔风险 (USDT)")
-                                                .size(12.0)
-                                                .color(palette.text_secondary),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui
-                                                    .add(
-                                                        egui::DragValue::new(
-                                                            &mut self.config.default_risk_usdt,
-                                                        )
-                                                        .speed(5.0)
-                                                        .range(1.0..=1_000_000.0),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    cfg_dirty = true;
-                                                }
-                                            },
-                                        );
-                                    });
-                                }
-                                SettingsTab::Network => {
-                                    ui.label(
-                                        RichText::new("HTTP 代理设置")
-                                            .size(12.0)
-                                            .strong()
-                                            .color(palette.text_primary),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new("同时作用于 REST 与 WebSocket 行情及交易连接。留空则直连（或自动读取系统 HTTPS_PROXY / HTTP_PROXY）。")
-                                            .size(11.5)
-                                            .color(palette.text_secondary),
-                                    );
-                                    ui.add_space(10.0);
-                                    ui.label(
-                                        RichText::new("代理地址")
-                                            .size(11.5)
-                                            .color(palette.text_secondary),
-                                    );
-                                    tv_input_field(
-                                        ui,
-                                        "settings_proxy_input",
-                                        &mut self.proxy_input,
-                                        "http://127.0.0.1:7897",
-                                        false,
-                                        true,
-                                        palette,
-                                    );
-                                    ui.add_space(12.0);
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 8.0;
-                                        if accent_button(ui, "应用并重连", 96.0, 28.0, palette)
-                                            .clicked()
-                                        {
-                                            self.config.proxy_url =
-                                                self.proxy_input.trim().to_string();
-                                            self.switch_feed(ctx);
-                                            if let Some((k, s)) = load_credentials() {
-                                                self.trading.connect(
-                                                    k,
-                                                    s,
-                                                    self.config.proxy_url.clone(),
-                                                    ctx.clone(),
+                                                ui.painter().text(
+                                                    Pos2::new(rr.left() + 12.0, rr.center().y),
+                                                    egui::Align2::LEFT_CENTER,
+                                                    label,
+                                                    egui::FontId::proportional(12.5),
+                                                    if selected {
+                                                        palette.active_text
+                                                    } else if rresp.hovered() {
+                                                        palette.text_primary
+                                                    } else {
+                                                        palette.text_secondary
+                                                    },
                                                 );
                                             }
-                                            self.set_toast(true, "代理设置已应用并重新连接".into());
-                                        }
-                                        if ghost_button(ui, "清空直连", 84.0, 28.0, palette).clicked()
-                                        {
-                                            self.proxy_input.clear();
-                                            self.config.proxy_url.clear();
-                                            self.switch_feed(ctx);
-                                            self.set_toast(true, "已清空代理并尝试直连".into());
+                                            if rresp.hovered() {
+                                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                            }
+                                            if rresp.clicked() {
+                                                self.settings_tab = tab;
+                                            }
                                         }
                                     });
-                                }
-                                SettingsTab::Api => {
-                                    let (act, dirty) = render_api_settings_content(
-                                        ui,
-                                        &mut self.api_modal,
-                                        &mut self.config,
-                                        &self.trade_status,
-                                        palette,
-                                    );
-                                    api_action = act;
-                                    if dirty {
-                                        cfg_dirty = true;
-                                    }
-                                }
-                            }
-                        });
+                                });
+                        },
+                    );
+
+                    // Vertical divider
+                    let (vdiv, _) = ui.allocate_exact_size(Vec2::new(1.0, body_h), Sense::hover());
+                    ui.painter().rect_filled(vdiv, 0.0, palette.border);
+
+                    // Right content area
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(content_w, body_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            Frame::none()
+                                .inner_margin(Margin::symmetric(20.0, 16.0))
+                                .show(ui, |ui| {
+                                    let inner_w = content_w - 40.0;
+                                    ui.vertical(|ui| {
+                                        ui.set_width(inner_w);
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("settings_content_scroll")
+                                            .max_height(body_h - 32.0)
+                                            .auto_shrink([false, false])
+                                            .show(ui, |ui| {
+                                                ui.set_width(inner_w);
+                                                match self.settings_tab {
+                                                    SettingsTab::Chart => {
+                                                        ui.label(
+                                                            RichText::new("外观与主题")
+                                                                .size(12.5)
+                                                                .strong()
+                                                                .color(palette.text_primary),
+                                                        );
+                                                        ui.add_space(4.0);
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(
+                                                                RichText::new("界面主题")
+                                                                    .size(12.0)
+                                                                    .color(palette.text_secondary),
+                                                            );
+                                                            ui.with_layout(
+                                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                                |ui| {
+                                                                    if pill_button(
+                                                                        ui,
+                                                                        "白天",
+                                                                        self.config.theme == ThemeMode::Light,
+                                                                        palette,
+                                                                    )
+                                                                    .clicked()
+                                                                    {
+                                                                        self.config.theme = ThemeMode::Light;
+                                                                        cfg_dirty = true;
+                                                                    }
+                                                                    if pill_button(
+                                                                        ui,
+                                                                        "夜晚",
+                                                                        self.config.theme == ThemeMode::Dark,
+                                                                        palette,
+                                                                    )
+                                                                    .clicked()
+                                                                    {
+                                                                        self.config.theme = ThemeMode::Dark;
+                                                                        cfg_dirty = true;
+                                                                    }
+                                                                },
+                                                            );
+                                                        });
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(
+                                                                RichText::new("K 线样式")
+                                                                    .size(12.0)
+                                                                    .color(palette.text_secondary),
+                                                            );
+                                                            ui.with_layout(
+                                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                                |ui| {
+                                                                    if pill_button(
+                                                                        ui,
+                                                                        "空心",
+                                                                        self.config.candle_style == CandleStyle::Hollow,
+                                                                        palette,
+                                                                    )
+                                                                    .clicked()
+                                                                    {
+                                                                        self.config.candle_style = CandleStyle::Hollow;
+                                                                        cfg_dirty = true;
+                                                                    }
+                                                                    if pill_button(
+                                                                        ui,
+                                                                        "实心",
+                                                                        self.config.candle_style == CandleStyle::Solid,
+                                                                        palette,
+                                                                    )
+                                                                    .clicked()
+                                                                    {
+                                                                        self.config.candle_style = CandleStyle::Solid;
+                                                                        cfg_dirty = true;
+                                                                    }
+                                                                },
+                                                            );
+                                                        });
+
+                                                        ui.add_space(10.0);
+                                                        ui.separator();
+                                                        ui.add_space(8.0);
+                                                        ui.label(
+                                                            RichText::new("坐标与画线")
+                                                                .size(12.5)
+                                                                .strong()
+                                                                .color(palette.text_primary),
+                                                        );
+                                                        ui.add_space(4.0);
+                                                        if ui
+                                                            .checkbox(
+                                                                &mut self.viewport.auto_fit_y,
+                                                                RichText::new("价格轴自动缩放 (Auto)")
+                                                                    .size(12.0)
+                                                                    .color(palette.text_primary),
+                                                            )
+                                                            .changed()
+                                                            && self.viewport.auto_fit_y
+                                                        {
+                                                            self.need_reset_view = true;
+                                                        }
+                                                        if ui
+                                                            .checkbox(
+                                                                &mut self.viewport.log_scale,
+                                                                RichText::new("对数坐标 (Log / 快捷键 L)")
+                                                                    .size(12.0)
+                                                                    .color(palette.text_primary),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            self.config.log_scale = self.viewport.log_scale;
+                                                            cfg_dirty = true;
+                                                        }
+                                                        if ui
+                                                            .checkbox(
+                                                                &mut self.config.magnet_enabled,
+                                                                RichText::new("OHLC 磁吸 (快捷键 M)")
+                                                                    .size(12.0)
+                                                                    .color(palette.text_primary),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            cfg_dirty = true;
+                                                        }
+                                                        ui.add_space(6.0);
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(
+                                                                RichText::new("仓位盒默认单笔风险 (USDT)")
+                                                                    .size(12.0)
+                                                                    .color(palette.text_secondary),
+                                                            );
+                                                            ui.with_layout(
+                                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                                |ui| {
+                                                                    if ui
+                                                                        .add_sized(
+                                                                            Vec2::new(110.0, 24.0),
+                                                                            egui::DragValue::new(
+                                                                                &mut self.config.default_risk_usdt,
+                                                                            )
+                                                                            .speed(5.0)
+                                                                            .range(1.0..=1_000_000.0),
+                                                                        )
+                                                                        .changed()
+                                                                    {
+                                                                        cfg_dirty = true;
+                                                                    }
+                                                                },
+                                                            );
+                                                        });
+                                                    }
+                                                    SettingsTab::Network => {
+                                                        ui.label(
+                                                            RichText::new("HTTP 代理设置")
+                                                                .size(12.5)
+                                                                .strong()
+                                                                .color(palette.text_primary),
+                                                        );
+                                                        ui.add_space(4.0);
+                                                        Frame::none()
+                                                            .fill(palette.surface_bg)
+                                                            .stroke(Stroke::new(1.0_f32, palette.border))
+                                                            .rounding(Rounding::same(6.0))
+                                                            .inner_margin(Margin::same(10.0))
+                                                            .show(ui, |ui| {
+                                                                ui.set_width(ui.available_width());
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new("同时作用于 REST 与 WebSocket 行情及交易连接。留空则直连（或自动读取系统 HTTPS_PROXY / HTTP_PROXY）。")
+                                                                            .size(11.5)
+                                                                            .color(palette.text_secondary),
+                                                                    )
+                                                                    .wrap(),
+                                                                );
+                                                            });
+                                                        ui.add_space(12.0);
+                                                        ui.label(
+                                                            RichText::new("代理地址")
+                                                                .size(11.5)
+                                                                .color(palette.text_secondary),
+                                                        );
+                                                        ui.add_space(2.0);
+                                                        tv_input_field(
+                                                            ui,
+                                                            "settings_proxy_input",
+                                                            &mut self.proxy_input,
+                                                            "http://127.0.0.1:7897",
+                                                            false,
+                                                            true,
+                                                            palette,
+                                                        );
+                                                        ui.add_space(14.0);
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                                            if accent_button(ui, "应用并重连", 98.0, 30.0, palette)
+                                                                .clicked()
+                                                            {
+                                                                self.config.proxy_url =
+                                                                    self.proxy_input.trim().to_string();
+                                                                self.switch_feed(ctx);
+                                                                if let Some((k, s)) = load_credentials() {
+                                                                    self.trading.connect(
+                                                                        k,
+                                                                        s,
+                                                                        self.config.proxy_url.clone(),
+                                                                        ctx.clone(),
+                                                                    );
+                                                                }
+                                                                self.set_toast(true, "代理设置已应用并重新连接".into());
+                                                            }
+                                                            if ghost_button(ui, "清空直连", 86.0, 30.0, palette).clicked()
+                                                            {
+                                                                self.proxy_input.clear();
+                                                                self.config.proxy_url.clear();
+                                                                self.switch_feed(ctx);
+                                                                self.set_toast(true, "已清空代理并尝试直连".into());
+                                                            }
+                                                        });
+                                                    }
+                                                    SettingsTab::Api => {
+                                                        let (act, dirty) = render_api_settings_content(
+                                                            ui,
+                                                            &mut self.api_modal,
+                                                            &mut self.config,
+                                                            &self.trade_status,
+                                                            palette,
+                                                        );
+                                                        api_action = act;
+                                                        if dirty {
+                                                            cfg_dirty = true;
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                    });
+                                });
+                        },
+                    );
                 });
             });
 

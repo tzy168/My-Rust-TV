@@ -618,19 +618,24 @@ pub fn render_api_settings_content(
         .rounding(Rounding::same(6.0))
         .inner_margin(Margin::same(10.0))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new(if cfg!(target_os = "macos") {
-                    "密钥仅加密保存于 macOS 钥匙串，不写入明文 JSON。币安后台请仅勾选「读取 / 合约交易」，严禁开启提现权限。"
-                } else {
-                    "密钥仅加密保存于 Windows 凭据管理器，不写入明文 JSON。币安后台请仅勾选「读取 / 合约交易」，严禁开启提现权限。"
-                })
-                .size(11.5)
-                .color(palette.text_secondary),
+            ui.set_width(ui.available_width());
+            ui.add(
+                egui::Label::new(
+                    RichText::new(if cfg!(target_os = "macos") {
+                        "密钥仅加密保存于 macOS 钥匙串，不写入明文 JSON。币安后台请仅勾选「读取 / 合约交易」，严禁开启提现权限。"
+                    } else {
+                        "密钥仅加密保存于 Windows 凭据管理器，不写入明文 JSON。币安后台请仅勾选「读取 / 合约交易」，严禁开启提现权限。"
+                    })
+                    .size(11.5)
+                    .color(palette.text_secondary),
+                )
+                .wrap(),
             );
         });
 
-    ui.add_space(10.0);
+    ui.add_space(12.0);
     ui.label(RichText::new("API Key").size(11.5).color(palette.text_secondary));
+    ui.add_space(2.0);
     tv_input_field(
         ui,
         "settings_api_key",
@@ -640,9 +645,10 @@ pub fn render_api_settings_content(
         true,
         palette,
     );
-    ui.add_space(8.0);
+    ui.add_space(10.0);
 
     ui.label(RichText::new("API Secret").size(11.5).color(palette.text_secondary));
+    ui.add_space(2.0);
     tv_input_field(
         ui,
         "settings_api_secret",
@@ -653,11 +659,11 @@ pub fn render_api_settings_content(
         palette,
     );
 
-    ui.add_space(12.0);
+    ui.add_space(14.0);
     ui.separator();
-    ui.add_space(8.0);
+    ui.add_space(10.0);
     ui.label(RichText::new("风控参数").size(12.0).strong().color(palette.text_primary));
-    ui.add_space(4.0);
+    ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("单笔最大名义价值 (USDT)")
@@ -666,7 +672,8 @@ pub fn render_api_settings_content(
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .add(
+                .add_sized(
+                    Vec2::new(110.0, 24.0),
                     egui::DragValue::new(&mut config.max_order_notional_usdt)
                         .speed(100.0)
                         .range(10.0..=10_000_000.0),
@@ -677,7 +684,7 @@ pub fn render_api_settings_content(
             }
         });
     });
-    ui.add_space(4.0);
+    ui.add_space(6.0);
     if ui
         .checkbox(
             &mut config.confirm_orders,
@@ -690,27 +697,46 @@ pub fn render_api_settings_content(
         config_dirty = true;
     }
 
-    if !modal.status_msg.is_empty() {
-        ui.add_space(6.0);
-        ui.label(RichText::new(&modal.status_msg).size(11.5).color(palette.bear));
+    let err_text = if !modal.status_msg.is_empty() {
+        Some(modal.status_msg.as_str())
     } else if let TradeConnectionStatus::Error(err) = trade_status {
-        ui.add_space(6.0);
-        ui.label(RichText::new(err).size(11.5).color(palette.bear));
+        Some(err.as_str())
+    } else {
+        None
+    };
+    if let Some(err) = err_text {
+        ui.add_space(10.0);
+        Frame::none()
+            .fill(Color32::from_rgba_unmultiplied(
+                palette.bear.r(),
+                palette.bear.g(),
+                palette.bear.b(),
+                20,
+            ))
+            .stroke(Stroke::new(1.0_f32, palette.bear.linear_multiply(0.45)))
+            .rounding(Rounding::same(4.0))
+            .inner_margin(Margin::symmetric(10.0, 7.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(RichText::new(err).size(11.5).color(palette.bear)).wrap(),
+                );
+            });
     }
 
-    ui.add_space(12.0);
+    ui.add_space(14.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        if accent_button(ui, "保存并连接", 96.0, 28.0, palette).clicked() {
+        if accent_button(ui, "保存并连接", 98.0, 30.0, palette).clicked() {
             action = Some(ApiModalAction::SaveAndConnect {
                 api_key: modal.api_key_input.clone(),
                 api_secret: modal.api_secret_input.clone(),
             });
         }
-        if ghost_button(ui, "断开连接", 84.0, 28.0, palette).clicked() {
+        if ghost_button(ui, "断开连接", 86.0, 30.0, palette).clicked() {
             action = Some(ApiModalAction::Disconnect);
         }
-        if ghost_button(ui, "清除密钥", 84.0, 28.0, palette).clicked() {
+        if ghost_button(ui, "清除密钥", 86.0, 30.0, palette).clicked() {
             action = Some(ApiModalAction::ClearSaved);
         }
     });

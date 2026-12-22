@@ -806,6 +806,27 @@ fn handle_plot_mouse(
         }
     }
 
+    // Cursor feedback for drawings when using the Cursor tool
+    if *active_tool == ToolKind::Cursor && plot_resp.hovered() {
+        if state.dragging.is_some() {
+            plot_resp.ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if let Some(pos) = pointer_pos {
+            if let Some((id, part)) = hit_test_topmost(drawings, symbol, tf, pos, transform) {
+                let is_selected = state.selected_id == Some(id);
+                let is_locked = drawings.get(id).is_some_and(|d| d.locked);
+                if is_selected && !is_locked {
+                    let icon = match part {
+                        HitPart::Handle(_) => egui::CursorIcon::Grab,
+                        HitPart::Body => egui::CursorIcon::Move,
+                    };
+                    plot_resp.ctx.set_cursor_icon(icon);
+                } else {
+                    plot_resp.ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+            }
+        }
+    }
+
     if plot_resp.drag_started() {
         if let Some(pos) = plot_resp.interact_pointer_pos() {
             if *active_tool == ToolKind::Cursor && shift_held {
@@ -813,22 +834,27 @@ fn handle_plot_mouse(
                 state.measure = Some((anchor, anchor));
                 state.measuring_active = true;
             } else if *active_tool == ToolKind::Cursor {
-                if let Some((id, part)) = hit_test_topmost(drawings, symbol, tf, pos, transform) {
-                    state.selected_id = Some(id);
-                    if let Some(d) = drawings.get(id).filter(|d| !d.locked) {
-                        state.dragging = Some(DragState {
-                            id,
-                            part,
-                            initial: d.clone(),
-                            start_anchor: Anchor {
-                                ts_ms: transform.x_to_time(pos.x) as i64,
-                                price: transform.y_to_price(pos.y).max(1e-9),
-                            },
-                            pushed_undo: false,
-                        });
+                // Only allow dragging the currently selected drawing (prevents accidental drags while panning)
+                if let Some(sel_id) = state.selected_id {
+                    if let Some(d) = drawings.get(sel_id).filter(|d| !d.locked && d.is_visible_on(symbol, tf)) {
+                        if let Some(part) = d.hit_test(pos, transform) {
+                            state.dragging = Some(DragState {
+                                id: sel_id,
+                                part,
+                                initial: d.clone(),
+                                start_anchor: Anchor {
+                                    ts_ms: transform.x_to_time(pos.x) as i64,
+                                    price: transform.y_to_price(pos.y).max(1e-9),
+                                },
+                                pushed_undo: false,
+                            });
+                        }
                     }
-                } else if let Some(ord) = hit_test_order_line(symbol, open_orders, pos, transform) {
-                    state.dragging_order = Some((ord.clone(), ord.display_price()));
+                }
+                if state.dragging.is_none() {
+                    if let Some(ord) = hit_test_order_line(symbol, open_orders, pos, transform) {
+                        state.dragging_order = Some((ord.clone(), ord.display_price()));
+                    }
                 }
             }
         }
