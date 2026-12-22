@@ -1,0 +1,632 @@
+use crate::model::{load_json, save_json, Candle, Timeframe};
+use crate::transform::ChartTransform;
+use egui::{Color32, Pos2};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+const MAX_UNDO: usize = 50;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Anchor {
+    pub ts_ms: i64,
+    pub price: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolKind {
+    Cursor,
+    HorizontalLine,
+    TrendLine,
+    Rectangle,
+    LongPosition,
+    ShortPosition,
+    Measure,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DrawingStyle {
+    pub color: [u8; 4],
+    pub stroke_width: f32,
+    pub dashed: bool,
+    pub fill_alpha: u8,
+}
+
+impl Default for DrawingStyle {
+    fn default() -> Self {
+        Self {
+            color: [41, 98, 255, 255],
+            stroke_width: 1.6,
+            dashed: false,
+            fill_alpha: 36,
+        }
+    }
+}
+
+impl DrawingStyle {
+    pub fn color32(&self) -> Color32 {
+        Color32::from_rgba_unmultiplied(
+            self.color[0],
+            self.color[1],
+            self.color[2],
+            self.color[3],
+        )
+    }
+
+    pub fn fill32(&self) -> Color32 {
+        Color32::from_rgba_unmultiplied(
+            self.color[0],
+            self.color[1],
+            self.color[2],
+            self.fill_alpha,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum DrawingKind {
+    HorizontalLine {
+        price: f64,
+        start_ts_ms: Option<i64>,
+    },
+    TrendLine {
+        start: Anchor,
+        end: Anchor,
+        extend_right: bool,
+    },
+    Rectangle {
+        start: Anchor,
+        end: Anchor,
+        show_midline: bool,
+    },
+    PositionBox {
+        is_long: bool,
+        entry: Anchor,
+        stop_price: f64,
+        target_price: f64,
+        end_ts_ms: i64,
+        risk_usdt: f64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Drawing {
+    pub id: u64,
+    pub symbol: String,
+    pub kind: DrawingKind,
+    pub style: DrawingStyle,
+    pub visible_tfs: u16,
+    pub locked: bool,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitPart {
+    Handle(usize),
+    Body,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PositionMetrics {
+    pub rr_ratio: f64,
+    pub stop_pct: f64,
+    pub target_pct: f64,
+    pub position_usdt: f64,
+    pub qty: f64,
+}
+
+pub fn calc_position_metrics(
+    is_long: bool,
+    entry: f64,
+    stop: f64,
+    target: f64,
+    risk_usdt: f64,
+) -> PositionMetrics {
+    let risk_dist = if is_long {
+        (entry - stop).abs()
+    } else {
+        (stop - entry).abs()
+    };
+    let reward_dist = if is_long {
+        (target - entry).abs()
+    } else {
+        (entry - target).abs()
+    };
+    let entry_safe = entry.abs().max(1e-9);
+    let stop_pct = (risk_dist / entry_safe) * 100.0;
+    let target_pct = (reward_dist / entry_safe) * 100.0;
+    let rr_ratio = if risk_dist > 1e-12 {
+        reward_dist / risk_dist
+    } else {
+        0.0
+    };
+    let position_usdt = if risk_dist > 1e-12 {
+        risk_usdt / (risk_dist / entry_safe)
+    } else {
+        0.0
+    };
+    let qty = position_usdt / entry_safe;
+    PositionMetrics {
+        rr_ratio,
+        stop_pct,
+        target_pct,
+        position_usdt,
+        qty,
+    }
+}
+
+impl Drawing {
+    pub fn is_visible_on(&self, symbol: &str, tf: Timeframe) -> bool {
+        self.symbol.eq_ignore_ascii_case(symbol) && (self.visible_tfs & tf.bit()) != 0
+    }
+
+    pub fn handles(&self, transform: &ChartTransform) -> Vec<Pos2> {
+        match &self.kind {
+            DrawingKind::HorizontalLine { price, start_ts_ms } => {
+                let y = transform.price_to_y(*price);
+                let x = match start_ts_ms {
+                    Some(ts) => transform.time_to_x(*ts as f64),
+                    None => transform.rect.center().x,
+                };
+                vec![Pos2::new(x, y)]
+            }
+            DrawingKind::TrendLine { start, end, .. } | DrawingKind::Rectangle { start, end, .. } => {
+                vec![
+                    transform.data_to_screen(start.ts_ms, start.price),
+                    transform.data_to_screen(end.ts_ms, end.price),
+                ]
+            }
+            DrawingKind::PositionBox {
+                entry,
+                stop_price,
+                target_price,
+                end_ts_ms,
+                ..
+            } => {
+                let x0 = transform.time_to_x(entry.ts_ms as f64);
+                let x1 = transform.time_to_x(*end_ts_ms as f64);
+                let xm = (x0 + x1) * 0.5;
+                let y_entry = transform.price_to_y(entry.price);
+                let y_tp = transform.price_to_y(*target_price);
+                let y_sl = transform.price_to_y(*stop_price);
+                vec![
+                    Pos2::new(x0, y_entry),
+                    Pos2::new(xm, y_tp),
+                    Pos2::new(xm, y_sl),
+                    Pos2::new(x1, y_entry),
+                ]
+            }
+        }
+    }
+
+    pub fn hit_test(&self, pos: Pos2, transform: &ChartTransform) -> Option<HitPart> {
+        const HANDLE_R: f32 = 8.5;
+        const LINE_R: f32 = 6.5;
+
+        for (idx, h) in self.handles(transform).into_iter().enumerate() {
+            if pos.distance(h) <= HANDLE_R {
+                return Some(HitPart::Handle(idx));
+            }
+        }
+
+        match &self.kind {
+            DrawingKind::HorizontalLine { price, start_ts_ms } => {
+                let y = transform.price_to_y(*price);
+                let min_x = start_ts_ms
+                    .map(|ts| transform.time_to_x(ts as f64))
+                    .unwrap_or(transform.rect.left());
+                if pos.x >= min_x - LINE_R && (pos.y - y).abs() <= LINE_R {
+                    return Some(HitPart::Body);
+                }
+            }
+            DrawingKind::TrendLine {
+                start,
+                end,
+                extend_right,
+            } => {
+                let a = transform.data_to_screen(start.ts_ms, start.price);
+                let b = transform.data_to_screen(end.ts_ms, end.price);
+                let dist = if *extend_right {
+                    point_to_ray_dist(pos, a, b)
+                } else {
+                    point_to_segment_dist(pos, a, b)
+                };
+                if dist <= LINE_R {
+                    return Some(HitPart::Body);
+                }
+            }
+            DrawingKind::Rectangle { start, end, .. } => {
+                let a = transform.data_to_screen(start.ts_ms, start.price);
+                let b = transform.data_to_screen(end.ts_ms, end.price);
+                let rect = egui::Rect::from_two_pos(a, b).expand(LINE_R);
+                if rect.contains(pos) {
+                    return Some(HitPart::Body);
+                }
+            }
+            DrawingKind::PositionBox {
+                entry,
+                stop_price,
+                target_price,
+                end_ts_ms,
+                ..
+            } => {
+                let x0 = transform.time_to_x(entry.ts_ms as f64);
+                let x1 = transform.time_to_x(*end_ts_ms as f64);
+                let y_min = transform
+                    .price_to_y(*target_price)
+                    .min(transform.price_to_y(*stop_price))
+                    .min(transform.price_to_y(entry.price));
+                let y_max = transform
+                    .price_to_y(*target_price)
+                    .max(transform.price_to_y(*stop_price))
+                    .max(transform.price_to_y(entry.price));
+                let rect = egui::Rect::from_min_max(
+                    Pos2::new(x0.min(x1), y_min),
+                    Pos2::new(x0.max(x1), y_max),
+                )
+                .expand(4.0);
+                if rect.contains(pos) {
+                    return Some(HitPart::Body);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn move_handle(&mut self, handle_idx: usize, anchor: Anchor, shift_held: bool) {
+        match &mut self.kind {
+            DrawingKind::HorizontalLine { price, start_ts_ms } => {
+                *price = anchor.price.max(1e-9);
+                if start_ts_ms.is_some() {
+                    *start_ts_ms = Some(anchor.ts_ms);
+                }
+            }
+            DrawingKind::TrendLine { start, end, .. } => match handle_idx {
+                0 => {
+                    *start = anchor;
+                    if shift_held {
+                        start.price = end.price;
+                    }
+                }
+                _ => {
+                    *end = anchor;
+                    if shift_held {
+                        end.price = start.price;
+                    }
+                }
+            },
+            DrawingKind::Rectangle { start, end, .. } => match handle_idx {
+                0 => *start = anchor,
+                _ => *end = anchor,
+            },
+            DrawingKind::PositionBox {
+                entry,
+                stop_price,
+                target_price,
+                end_ts_ms,
+                ..
+            } => match handle_idx {
+                0 => {
+                    let dt = anchor.ts_ms - entry.ts_ms;
+                    let dp = anchor.price - entry.price;
+                    entry.ts_ms = anchor.ts_ms;
+                    entry.price = anchor.price.max(1e-9);
+                    *end_ts_ms += dt;
+                    *stop_price = (*stop_price + dp).max(1e-9);
+                    *target_price = (*target_price + dp).max(1e-9);
+                }
+                1 => *target_price = anchor.price.max(1e-9),
+                2 => *stop_price = anchor.price.max(1e-9),
+                _ => *end_ts_ms = anchor.ts_ms,
+            },
+        }
+    }
+
+    pub fn translate(&mut self, delta_ts_ms: i64, start_price: f64, cur_price: f64, log_scale: bool) {
+        let shift_price = |p: f64| -> f64 {
+            if log_scale {
+                let ratio = cur_price.max(1e-9) / start_price.max(1e-9);
+                (p * ratio).max(1e-9)
+            } else {
+                (p + (cur_price - start_price)).max(1e-9)
+            }
+        };
+
+        match &mut self.kind {
+            DrawingKind::HorizontalLine { price, start_ts_ms } => {
+                *price = shift_price(*price);
+                if let Some(ts) = start_ts_ms {
+                    *ts += delta_ts_ms;
+                }
+            }
+            DrawingKind::TrendLine { start, end, .. } | DrawingKind::Rectangle { start, end, .. } => {
+                start.ts_ms += delta_ts_ms;
+                start.price = shift_price(start.price);
+                end.ts_ms += delta_ts_ms;
+                end.price = shift_price(end.price);
+            }
+            DrawingKind::PositionBox {
+                entry,
+                stop_price,
+                target_price,
+                end_ts_ms,
+                ..
+            } => {
+                entry.ts_ms += delta_ts_ms;
+                entry.price = shift_price(entry.price);
+                *end_ts_ms += delta_ts_ms;
+                *stop_price = shift_price(*stop_price);
+                *target_price = shift_price(*target_price);
+            }
+        }
+    }
+}
+
+pub fn point_to_segment_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_sq();
+    if len_sq < 1e-6 {
+        return p.distance(a);
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
+}
+
+pub fn point_to_ray_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_sq();
+    if len_sq < 1e-6 {
+        return p.distance(a);
+    }
+    let t = ((p - a).dot(ab) / len_sq).max(0.0);
+    p.distance(a + ab * t)
+}
+
+pub fn snap_to_ohlc(
+    cursor: Pos2,
+    candles: &[Candle],
+    transform: &ChartTransform,
+    interval_ms: i64,
+    max_px_dist: f32,
+) -> Option<(Anchor, Pos2)> {
+    if candles.is_empty() {
+        return None;
+    }
+    let ts = transform.x_to_time(cursor.x) as i64;
+    let idx = match candles.binary_search_by_key(&ts, |c| c.open_time) {
+        Ok(i) => i,
+        Err(i) => {
+            if i == 0 {
+                0
+            } else if i >= candles.len() {
+                candles.len() - 1
+            } else if (candles[i].open_time - ts).abs() < (ts - candles[i - 1].open_time).abs() {
+                i
+            } else {
+                i - 1
+            }
+        }
+    };
+    let c = candles[idx];
+    if (c.open_time - ts).abs() > interval_ms * 2 {
+        return None;
+    }
+    let x = transform.time_to_x(c.open_time as f64);
+    let prices = [c.open, c.high, c.low, c.close];
+    let mut best: Option<(f64, Pos2, f32)> = None;
+    for p in prices {
+        let pos = Pos2::new(x, transform.price_to_y(p));
+        let dist = cursor.distance(pos);
+        if dist <= max_px_dist && best.map_or(true, |b| dist < b.2) {
+            best = Some((p, pos, dist));
+        }
+    }
+    best.map(|(price, pos, _)| {
+        (
+            Anchor {
+                ts_ms: c.open_time,
+                price,
+            },
+            pos,
+        )
+    })
+}
+
+#[derive(Debug, Default)]
+pub struct DrawingStore {
+    pub items: Vec<Drawing>,
+    next_id: u64,
+    undo_stack: Vec<Vec<Drawing>>,
+    redo_stack: Vec<Vec<Drawing>>,
+}
+
+impl DrawingStore {
+    pub fn load(path: &Path) -> Self {
+        let items: Vec<Drawing> = load_json(path).unwrap_or_default();
+        let next_id = items.iter().map(|d| d.id).max().unwrap_or(0) + 1;
+        Self {
+            items,
+            next_id,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
+    pub fn save(&self, path: &Path) {
+        let _ = save_json(path, &self.items);
+    }
+
+    pub fn push_undo_snapshot(&mut self) {
+        self.undo_stack.push(self.items.clone());
+        if self.undo_stack.len() > MAX_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if let Some(prev) = self.undo_stack.pop() {
+            self.redo_stack.push(self.items.clone());
+            self.items = prev;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if let Some(next) = self.redo_stack.pop() {
+            self.undo_stack.push(self.items.clone());
+            self.items = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn add(&mut self, symbol: &str, kind: DrawingKind, style: DrawingStyle) -> u64 {
+        self.push_undo_snapshot();
+        let id = self.next_id;
+        self.next_id += 1;
+        self.items.push(Drawing {
+            id,
+            symbol: symbol.to_uppercase(),
+            kind,
+            style,
+            visible_tfs: u16::MAX,
+            locked: false,
+            note: String::new(),
+        });
+        id
+    }
+
+    pub fn remove(&mut self, id: u64) -> bool {
+        if let Some(pos) = self.items.iter().position(|d| d.id == id) {
+            self.push_undo_snapshot();
+            self.items.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_symbol(&mut self, symbol: &str) -> bool {
+        let before = self.items.len();
+        if self
+            .items
+            .iter()
+            .any(|d| d.symbol.eq_ignore_ascii_case(symbol))
+        {
+            self.push_undo_snapshot();
+            self.items
+                .retain(|d| !d.symbol.eq_ignore_ascii_case(symbol));
+            return self.items.len() != before;
+        }
+        false
+    }
+
+    pub fn get(&self, id: u64) -> Option<&Drawing> {
+        self.items.iter().find(|d| d.id == id)
+    }
+
+    pub fn get_mut(&mut self, id: u64) -> Option<&mut Drawing> {
+        self.items.iter_mut().find(|d| d.id == id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transform::Viewport;
+    use egui::Rect;
+
+    fn test_transform() -> ChartTransform {
+        ChartTransform::new(
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1000.0, 500.0)),
+            Viewport {
+                t_min: 1_000_000.0,
+                t_max: 2_000_000.0,
+                p_min: 100.0,
+                p_max: 200.0,
+                auto_fit_y: false,
+                log_scale: false,
+            },
+        )
+    }
+
+    #[test]
+    fn test_position_metrics() {
+        let m = calc_position_metrics(true, 100.0, 95.0, 115.0, 100.0);
+        assert!((m.rr_ratio - 3.0).abs() < 1e-6);
+        assert!((m.stop_pct - 5.0).abs() < 1e-6);
+        assert!((m.target_pct - 15.0).abs() < 1e-6);
+        assert!((m.position_usdt - 2000.0).abs() < 1e-6);
+        assert!((m.qty - 20.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_hit_testing_and_magnet() {
+        let tf = test_transform();
+        let hline = Drawing {
+            id: 1,
+            symbol: "BTCUSDT".into(),
+            kind: DrawingKind::HorizontalLine {
+                price: 150.0,
+                start_ts_ms: None,
+            },
+            style: DrawingStyle::default(),
+            visible_tfs: u16::MAX,
+            locked: false,
+            note: String::new(),
+        };
+        let y = tf.price_to_y(150.0);
+        assert_eq!(hline.hit_test(Pos2::new(200.0, y + 2.0), &tf), Some(HitPart::Body));
+        assert_eq!(hline.hit_test(Pos2::new(200.0, y + 30.0), &tf), None);
+
+        let candles = vec![Candle {
+            open_time: 1_500_000,
+            open: 140.0,
+            high: 160.0,
+            low: 130.0,
+            close: 150.0,
+            volume: 10.0,
+            close_time: 1_559_999,
+        }];
+        let near_high = Pos2::new(tf.time_to_x(1_500_000.0) + 2.0, tf.price_to_y(160.0) + 3.0);
+        let snapped = snap_to_ohlc(near_high, &candles, &tf, 60_000, 24.0).expect("should snap");
+        assert!((snapped.0.price - 160.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_undo_redo_and_json_roundtrip() {
+        let mut store = DrawingStore::default();
+        let id = store.add(
+            "BTCUSDT",
+            DrawingKind::HorizontalLine {
+                price: 95000.0,
+                start_ts_ms: None,
+            },
+            DrawingStyle::default(),
+        );
+        assert_eq!(store.items.len(), 1);
+        assert!(store.undo());
+        assert_eq!(store.items.len(), 0);
+        assert!(store.redo());
+        assert_eq!(store.items.len(), 1);
+        assert_eq!(store.items[0].id, id);
+
+        let path = std::env::temp_dir().join("my_rust_tv_test_drawings.json");
+        store.save(&path);
+        let loaded = DrawingStore::load(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.items.len(), 1);
+        assert_eq!(loaded.items[0].symbol, "BTCUSDT");
+    }
+}
