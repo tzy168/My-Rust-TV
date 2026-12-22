@@ -21,10 +21,14 @@ jobs:
         include:
           - name: windows-x64
             target: x86_64-pc-windows-msvc
-            asset_name: My-Rust-TV-windows-x64.zip
+            zip_name: My-Rust-TV-windows-x64.zip
+            setup_base: My-Rust-TV-windows-x64-setup
+            arch_mode: x64
           - name: windows-x86
             target: i686-pc-windows-msvc
-            asset_name: My-Rust-TV-windows-x86.zip
+            zip_name: My-Rust-TV-windows-x86.zip
+            setup_base: My-Rust-TV-windows-x86-setup
+            arch_mode: x86
 
     steps:
       - name: Checkout
@@ -70,13 +74,29 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/my-rust-tv.exe" "stage/my-rust-tv.exe"
           Copy-Item "README.md" "stage/README.md"
-          Compress-Archive -Path "stage/*" -DestinationPath "dist/${{ matrix.asset_name }}" -Force
+          Compress-Archive -Path "stage/*" -DestinationPath "dist/${{ matrix.zip_name }}" -Force
+
+      - name: Package Windows Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path "Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $bin = (Resolve-Path "target/${{ matrix.target }}/release/my-rust-tv.exe").Path
+          $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
+          $iscc = if ($isccCmd) { $isccCmd.Source } elseif (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") { "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" } else { $null }
+          if (-not $iscc) {
+            choco install innosetup -y
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DAppVersion=$ver" "/DBinaryPath=$bin" "/DOutputBaseName=${{ matrix.setup_base }}" "/DArchMode=${{ matrix.arch_mode }}" "installer/my-rust-tv.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
-          path: dist/${{ matrix.asset_name }}
+          path: |
+            dist/${{ matrix.zip_name }}
+            dist/${{ matrix.setup_base }}.exe
 
   release:
     name: Publish GitHub Release

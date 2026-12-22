@@ -28,12 +28,15 @@
 
 | 平台 | 发布产物 | 最低系统要求 |
 | :--- | :--- | :--- |
-| Windows 64位 | `My-Rust-TV-windows-x64.zip` | Windows 10 / 11 (x64) |
-| Windows 32位 | `My-Rust-TV-windows-x86.zip` | Windows 10 / 11 (x86) |
+| Windows 64位（安装版，推荐） | `My-Rust-TV-windows-x64-setup.exe` | Windows 10 / 11 (x64) |
+| Windows 64位（绿色免安装） | `My-Rust-TV-windows-x64.zip` | Windows 10 / 11 (x64) |
+| Windows 32位（安装版） | `My-Rust-TV-windows-x86-setup.exe` | Windows 10 / 11 (x86) |
+| Windows 32位（绿色免安装） | `My-Rust-TV-windows-x86.zip` | Windows 10 / 11 (x86) |
 | macOS (M 芯片 / Apple Silicon) | `My-Rust-TV-macos-arm64.dmg` | macOS 11+ (arm64) |
 | macOS (Intel 芯片) | `My-Rust-TV-macos-x64.dmg` | macOS 11+ (x86_64) |
 
-- **Windows**：解压后直接运行 `my-rust-tv.exe`（已静态链接运行库，开箱即用）。
+- **Windows（安装版）**：双击 `*-setup.exe` 按向导安装（免管理员权限），自动创建桌面与开始菜单图标，后续点击桌面图标一键启动，支持在系统「已安装的应用」中卸载。
+- **Windows（绿色版）**：解压后直接运行 `my-rust-tv.exe`（已静态链接运行库，开箱即用）。
 - **macOS**：打开 `.dmg` 将 `My-Rust-TV.app` 拖入「应用程序」。由于开源构建未进行 Apple 公证，首次打开若提示“已损坏”或“无法打开”，请在终端执行一次放行命令：
   ```bash
   xattr -cr /Applications/My-Rust-TV.app
@@ -47,6 +50,12 @@
 git clone https://github.com/tzy168/My-Rust-TV.git
 cd My-Rust-TV
 cargo run --release
+```
+
+Windows 本地一键编译并安装到桌面图标（可直接双击启动）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\install-desktop.ps1
 ```
 
 运行单元测试：
@@ -108,7 +117,8 @@ cargo test
 ### How to Use
 
 1. **Download from [GitHub Releases](https://github.com/tzy168/My-Rust-TV/releases)**:
-   - Windows 64-bit / 32-bit: `My-Rust-TV-windows-x64.zip` / `My-Rust-TV-windows-x86.zip`
+   - Windows Installer (recommended, creates Desktop & Start Menu shortcuts): `My-Rust-TV-windows-x64-setup.exe` / `My-Rust-TV-windows-x86-setup.exe`
+   - Windows Portable ZIP: `My-Rust-TV-windows-x64.zip` / `My-Rust-TV-windows-x86.zip`
    - macOS Apple Silicon / Intel: `My-Rust-TV-macos-arm64.dmg` / `My-Rust-TV-macos-x64.dmg`
    - *macOS first-launch note*: Since builds are unsigned/not notarized, if macOS reports the app is damaged or cannot be opened, run once in Terminal:
      ```bash
