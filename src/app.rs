@@ -5,8 +5,12 @@ use crate::model::{
     app_data_dir, load_json, merge_older_candles, save_json, upsert_candle, AppConfig, Candle,
     ConnectionStatus, MarketEvent, Timeframe,
 };
+use crate::theme::{
+    apply_egui_theme, draw_redo_icon, draw_tool_icon, draw_trash_icon, draw_undo_icon, pill_button,
+    rail_icon_button, toolbar_divider, CandleStyle, ThemeMode, ThemePalette,
+};
 use crate::transform::Viewport;
-use egui::{Color32, RichText};
+use egui::{Color32, Frame, Margin, Pos2, RichText, Stroke};
 use std::path::PathBuf;
 
 const PRESET_SYMBOLS: [&str; 6] = [
@@ -20,6 +24,7 @@ pub struct MyRustTvApp {
     symbol_input: String,
     proxy_input: String,
     show_proxy_panel: bool,
+    applied_theme: Option<ThemeMode>,
     candles: Vec<Candle>,
     viewport: Viewport,
     active_tool: ToolKind,
@@ -50,6 +55,7 @@ impl MyRustTvApp {
             symbol_input,
             proxy_input,
             show_proxy_panel: false,
+            applied_theme: None,
             candles: Vec::new(),
             viewport,
             active_tool: ToolKind::Cursor,
@@ -101,7 +107,7 @@ impl MyRustTvApp {
                     upsert_candle(&mut self.candles, candle);
                     if self.viewport.auto_fit_y && !self.candles.is_empty() {
                         let mut tf = crate::transform::ChartTransform::new(
-                            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 600.0)),
+                            egui::Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(1000.0, 600.0)),
                             self.viewport,
                         );
                         tf.fit_y_to_candles(&self.candles);
@@ -119,22 +125,43 @@ impl MyRustTvApp {
 
 impl eframe::App for MyRustTvApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.applied_theme != Some(self.config.theme) {
+            apply_egui_theme(ctx, self.config.theme);
+            self.applied_theme = Some(self.config.theme);
+        }
         if !self.initialized {
             self.initialized = true;
             self.switch_feed(ctx);
         }
         self.poll_market_events();
 
+        let palette = ThemePalette::from_mode(self.config.theme);
+
         // Top toolbar
+        let top_frame = Frame::none()
+            .fill(palette.panel_bg)
+            .inner_margin(Margin::symmetric(10.0, 0.0));
         egui::TopBottomPanel::top("top_bar")
-            .exact_height(38.0)
+            .frame(top_frame)
+            .exact_height(44.0)
+            .show_separator_line(false)
             .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(rect.left() - 10.0, rect.bottom()),
+                        Pos2::new(rect.right() + 10.0, rect.bottom()),
+                    ],
+                    Stroke::new(1.0_f32, palette.border),
+                );
+
                 ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = 4.0;
 
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.symbol_input)
-                            .desired_width(88.0)
+                            .desired_width(82.0)
+                            .font(egui::FontId::monospace(12.5))
                             .hint_text("BTCUSDT"),
                     );
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -148,7 +175,8 @@ impl eframe::App for MyRustTvApp {
 
                     for sym in PRESET_SYMBOLS {
                         let selected = self.config.symbol.eq_ignore_ascii_case(sym);
-                        if ui.selectable_label(selected, sym.trim_end_matches("USDT")).clicked()
+                        if pill_button(ui, sym.trim_end_matches("USDT"), selected, &palette)
+                            .clicked()
                             && !selected
                         {
                             self.config.symbol = sym.to_string();
@@ -157,7 +185,7 @@ impl eframe::App for MyRustTvApp {
                         }
                     }
 
-                    ui.separator();
+                    toolbar_divider(ui, &palette);
 
                     for tf in [
                         Timeframe::M1,
@@ -169,37 +197,61 @@ impl eframe::App for MyRustTvApp {
                         Timeframe::W1,
                     ] {
                         let selected = self.config.timeframe == tf;
-                        if ui.selectable_label(selected, tf.as_str()).clicked() && !selected {
+                        if pill_button(ui, tf.as_str(), selected, &palette).clicked() && !selected {
                             self.config.timeframe = tf;
                             self.switch_feed(ctx);
                         }
                     }
+                    ui.menu_button(
+                        RichText::new("更多").size(12.0).color(palette.text_secondary),
+                        |ui| {
+                            for tf in [Timeframe::M3, Timeframe::M30, Timeframe::H2, Timeframe::H12]
+                            {
+                                let selected = self.config.timeframe == tf;
+                                if ui.selectable_label(selected, tf.as_str()).clicked() {
+                                    self.config.timeframe = tf;
+                                    self.switch_feed(ctx);
+                                    ui.close_menu();
+                                }
+                            }
+                        },
+                    );
 
-                    ui.separator();
+                    toolbar_divider(ui, &palette);
 
-                    if ui
-                        .selectable_label(self.viewport.auto_fit_y, "Auto")
+                    let is_hollow = self.config.candle_style == CandleStyle::Hollow;
+                    if pill_button(ui, "空心K线", is_hollow, &palette)
+                        .on_hover_text("切换实心 / 空心 K 线（阳线空心、阴线实心）")
                         .clicked()
                     {
+                        self.config.candle_style = self.config.candle_style.toggle();
+                        self.save_config();
+                    }
+                    if pill_button(ui, "Auto", self.viewport.auto_fit_y, &palette).clicked() {
                         self.viewport.auto_fit_y = !self.viewport.auto_fit_y;
                         if self.viewport.auto_fit_y {
                             self.need_reset_view = true;
                         }
                     }
-                    if ui.selectable_label(self.viewport.log_scale, "Log").clicked() {
+                    if pill_button(ui, "Log", self.viewport.log_scale, &palette)
+                        .on_hover_text("对数坐标 (L)")
+                        .clicked()
+                    {
                         self.viewport.log_scale = !self.viewport.log_scale;
                         self.config.log_scale = self.viewport.log_scale;
                         self.save_config();
                     }
-                    if ui
-                        .selectable_label(self.config.magnet_enabled, "磁吸")
-                        .on_hover_text("OHLC 磁吸 (快捷键 M，按住 Ctrl 临时反转)")
+                    if pill_button(ui, "磁吸", self.config.magnet_enabled, &palette)
+                        .on_hover_text("OHLC 磁吸 (M，按住 Ctrl 临时反转)")
                         .clicked()
                     {
                         self.config.magnet_enabled = !self.config.magnet_enabled;
                         self.save_config();
                     }
-                    if ui.button("重置").on_hover_text("重置视图 (R)").clicked() {
+                    if pill_button(ui, "重置", false, &palette)
+                        .on_hover_text("重置视图 (R)")
+                        .clicked()
+                    {
                         self.need_reset_view = true;
                     }
 
@@ -207,34 +259,50 @@ impl eframe::App for MyRustTvApp {
                         let (dot, color, tip) = match &self.status {
                             ConnectionStatus::Live => (
                                 "● 实时",
-                                Color32::from_rgb(38, 166, 154),
-                                "Binance 合约 WebSocket 已连接".to_string(),
+                                palette.bull,
+                                "Binance 合约 WebSocket 已连接（点击重连）".to_string(),
                             ),
                             ConnectionStatus::Connecting => (
                                 "◌ 连接中",
-                                Color32::from_rgb(255, 193, 7),
+                                Color32::from_rgb(245, 158, 11),
                                 "正在连接 Binance 合约行情...".to_string(),
                             ),
-                            ConnectionStatus::Error(err) => (
-                                "✕ 连接失败",
-                                Color32::from_rgb(239, 83, 80),
-                                err.clone(),
-                            ),
-                            ConnectionStatus::Disconnected => (
-                                "○ 未连接",
-                                Color32::GRAY,
-                                "未连接".to_string(),
-                            ),
+                            ConnectionStatus::Error(err) => {
+                                ("✕ 失败", palette.bear, format!("{err}\n（点击重连）"))
+                            }
+                            ConnectionStatus::Disconnected => {
+                                ("○ 离线", palette.text_muted, "未连接（点击重连）".to_string())
+                            }
                         };
-                        ui.label(RichText::new(dot).color(color))
+                        let status_resp = ui
+                            .add(
+                                egui::Button::new(RichText::new(dot).size(12.0).color(color))
+                                    .fill(palette.surface_bg)
+                                    .stroke(Stroke::new(1.0_f32, palette.border))
+                                    .rounding(egui::Rounding::same(6.0)),
+                            )
                             .on_hover_text(tip);
-
-                        if ui.button("重连").clicked() {
+                        if status_resp.clicked() {
                             self.switch_feed(ctx);
                         }
-                        if ui
-                            .selectable_label(self.show_proxy_panel, "代理")
+
+                        if pill_button(ui, self.config.theme.next_label(), false, &palette)
+                            .on_hover_text("切换白天 / 夜晚主题")
                             .clicked()
+                        {
+                            self.config.theme = self.config.theme.toggle();
+                            self.save_config();
+                        }
+
+                        let has_proxy = !self.config.proxy_url.trim().is_empty();
+                        if pill_button(
+                            ui,
+                            if has_proxy { "代理●" } else { "代理" },
+                            self.show_proxy_panel,
+                            &palette,
+                        )
+                        .on_hover_text("配置 HTTP 代理（用于 Binance REST 与 WebSocket）")
+                        .clicked()
                         {
                             self.show_proxy_panel = !self.show_proxy_panel;
                         }
@@ -243,93 +311,168 @@ impl eframe::App for MyRustTvApp {
             });
 
         if self.show_proxy_panel {
-            egui::TopBottomPanel::top("proxy_bar").show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("HTTP 代理 (留空直连):");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.proxy_input)
-                            .desired_width(240.0)
-                            .hint_text("http://127.0.0.1:7897"),
+            let proxy_frame = Frame::none()
+                .fill(palette.panel_bg)
+                .inner_margin(Margin::symmetric(12.0, 6.0));
+            egui::TopBottomPanel::top("proxy_bar")
+                .frame(proxy_frame)
+                .show_separator_line(false)
+                .show(ctx, |ui| {
+                    let rect = ui.max_rect();
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(rect.left() - 12.0, rect.bottom() + 6.0),
+                            Pos2::new(rect.right() + 12.0, rect.bottom() + 6.0),
+                        ],
+                        Stroke::new(1.0_f32, palette.border),
                     );
-                    if ui.button("应用并重连").clicked() {
-                        self.config.proxy_url = self.proxy_input.trim().to_string();
-                        self.show_proxy_panel = false;
-                        self.switch_feed(ctx);
-                    }
-                    if ui.button("清空").clicked() {
-                        self.proxy_input.clear();
-                        self.config.proxy_url.clear();
-                        self.switch_feed(ctx);
-                    }
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("HTTP 代理 (留空直连):")
+                                .size(12.0)
+                                .color(palette.text_secondary),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.proxy_input)
+                                .desired_width(240.0)
+                                .hint_text("http://127.0.0.1:7897"),
+                        );
+                        if pill_button(ui, "应用并重连", true, &palette).clicked() {
+                            self.config.proxy_url = self.proxy_input.trim().to_string();
+                            self.show_proxy_panel = false;
+                            self.switch_feed(ctx);
+                        }
+                        if pill_button(ui, "清空", false, &palette).clicked() {
+                            self.proxy_input.clear();
+                            self.config.proxy_url.clear();
+                            self.switch_feed(ctx);
+                        }
+                    });
                 });
-            });
         }
 
-        // Left drawing toolbar
+        // Left sleek vector-icon drawing rail
+        let rail_frame = Frame::none()
+            .fill(palette.panel_bg)
+            .inner_margin(Margin::symmetric(7.0, 8.0));
         egui::SidePanel::left("tool_bar")
+            .frame(rail_frame)
             .resizable(false)
-            .exact_width(72.0)
+            .exact_width(50.0)
+            .show_separator_line(false)
             .show(ctx, |ui| {
-                ui.vertical_centered_justified(|ui| {
-                    ui.add_space(6.0);
+                let rect = ui.max_rect();
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(rect.right() + 7.0, rect.top() - 8.0),
+                        Pos2::new(rect.right() + 7.0, rect.bottom() + 8.0),
+                    ],
+                    Stroke::new(1.0_f32, palette.border),
+                );
+
+                ui.vertical_centered(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
                     let tools = [
                         (ToolKind::Cursor, "指针 (1)"),
                         (ToolKind::HorizontalLine, "水平线 (2)"),
                         (ToolKind::TrendLine, "趋势线 (3)"),
-                        (ToolKind::Rectangle, "矩形 (4)"),
-                        (ToolKind::LongPosition, "做多 (5)"),
-                        (ToolKind::ShortPosition, "做空 (6)"),
-                        (ToolKind::Measure, "测距"),
+                        (ToolKind::Rectangle, "矩形区域 (4)"),
+                        (ToolKind::LongPosition, "做多盈亏比 (5)"),
+                        (ToolKind::ShortPosition, "做空盈亏比 (6)"),
+                        (ToolKind::Measure, "测距尺 (Shift+拖拽)"),
                     ];
-                    for (tool, label) in tools {
-                        if ui.selectable_label(self.active_tool == tool, label).clicked() {
+                    for (tool, tip) in tools {
+                        if rail_icon_button(
+                            ui,
+                            self.active_tool == tool,
+                            true,
+                            tip,
+                            &palette,
+                            |painter, r, fg| draw_tool_icon(painter, r, fg, tool, &palette),
+                        )
+                        .clicked()
+                        {
                             self.active_tool = tool;
                         }
                     }
 
-                    ui.separator();
-                    ui.label(RichText::new("风险(U)").size(11.0));
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut self.config.default_risk_usdt)
-                                .speed(5.0)
-                                .range(1.0..=1_000_000.0),
-                        )
-                        .changed()
-                    {
-                        self.save_config();
-                    }
+                    ui.add_space(4.0);
+                    let (div_rect, _) =
+                        ui.allocate_exact_size(egui::Vec2::new(26.0, 1.0), egui::Sense::hover());
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(div_rect.left(), div_rect.center().y),
+                            Pos2::new(div_rect.right(), div_rect.center().y),
+                        ],
+                        Stroke::new(1.0_f32, palette.border),
+                    );
+                    ui.add_space(4.0);
 
-                    ui.separator();
-                    if ui
-                        .add_enabled(self.drawings.can_undo(), egui::Button::new("撤销"))
-                        .on_hover_text("Ctrl+Z")
-                        .clicked()
+                    if rail_icon_button(
+                        ui,
+                        false,
+                        self.drawings.can_undo(),
+                        "撤销 (Ctrl+Z)",
+                        &palette,
+                        draw_undo_icon,
+                    )
+                    .clicked()
                         && self.drawings.undo()
                     {
                         self.drawings.save(&self.drawings_path);
                     }
-                    if ui
-                        .add_enabled(self.drawings.can_redo(), egui::Button::new("重做"))
-                        .on_hover_text("Ctrl+Y")
-                        .clicked()
+                    if rail_icon_button(
+                        ui,
+                        false,
+                        self.drawings.can_redo(),
+                        "重做 (Ctrl+Y)",
+                        &palette,
+                        draw_redo_icon,
+                    )
+                    .clicked()
                         && self.drawings.redo()
                     {
                         self.drawings.save(&self.drawings_path);
                     }
-                    if ui.button("清空画线").clicked()
+                    if rail_icon_button(
+                        ui,
+                        false,
+                        true,
+                        "清空当前币种画线",
+                        &palette,
+                        draw_trash_icon,
+                    )
+                    .clicked()
                         && self.drawings.clear_symbol(&self.config.symbol)
                     {
                         self.chart_state.selected_id = None;
                         self.chart_state.edit_popup_id = None;
                         self.drawings.save(&self.drawings_path);
                     }
+
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("风险U")
+                            .size(10.0)
+                            .color(palette.text_muted),
+                    );
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.config.default_risk_usdt)
+                                .speed(5.0)
+                                .range(1.0..=1_000_000.0),
+                        )
+                        .on_hover_text("新建多空盈亏比仓位盒时的默认单笔风险 (USDT)")
+                        .changed()
+                    {
+                        self.save_config();
+                    }
                 });
             });
 
         // Main chart area
         egui::CentralPanel::default()
-            .frame(egui::Frame::none())
+            .frame(Frame::none())
             .show(ctx, |ui| {
                 if self.need_reset_view && !self.candles.is_empty() {
                     let mut tf = crate::transform::ChartTransform::new(
@@ -350,6 +493,9 @@ impl eframe::App for MyRustTvApp {
                     &mut self.active_tool,
                     &mut self.config.magnet_enabled,
                     self.config.default_risk_usdt,
+                    self.config.candle_style,
+                    &palette,
+                    &self.status,
                     &mut self.drawings,
                     &mut self.chart_state,
                 );

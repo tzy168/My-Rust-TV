@@ -2,18 +2,11 @@ use crate::drawing::{
     calc_position_metrics, snap_to_ohlc, Anchor, Drawing, DrawingKind, DrawingStore, DrawingStyle,
     HitPart, ToolKind,
 };
-use crate::model::{format_price, format_volume, Candle, Timeframe};
+use crate::model::{format_price, format_volume, Candle, ConnectionStatus, Timeframe};
+use crate::theme::{contrast_fg, CandleStyle, ThemePalette};
 use crate::transform::{nice_step, ChartTransform, Viewport};
 use chrono::{DateTime, Local, TimeZone};
-use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
-
-const BG_COLOR: Color32 = Color32::from_rgb(19, 23, 34);
-const GRID_COLOR: Color32 = Color32::from_rgb(30, 34, 45);
-const AXIS_BG: Color32 = Color32::from_rgb(24, 28, 39);
-const AXIS_TEXT: Color32 = Color32::from_rgb(154, 160, 172);
-const BULL_COLOR: Color32 = Color32::from_rgb(38, 166, 154);
-const BEAR_COLOR: Color32 = Color32::from_rgb(239, 83, 80);
-const CROSSHAIR_COLOR: Color32 = Color32::from_rgb(120, 128, 145);
+use egui::{Align2, Color32, FontId, Pos2, Rect, Rounding, Sense, Shape, Stroke, Ui, Vec2};
 
 const PRICE_AXIS_W: f32 = 76.0;
 const TIME_AXIS_H: f32 = 26.0;
@@ -60,6 +53,9 @@ pub fn render_chart(
     active_tool: &mut ToolKind,
     magnet_enabled: &mut bool,
     default_risk_usdt: f64,
+    candle_style: CandleStyle,
+    palette: &ThemePalette,
+    status: &ConnectionStatus,
     drawings: &mut DrawingStore,
     state: &mut ChartInteractionState,
 ) -> ChartRenderOutput {
@@ -466,27 +462,28 @@ pub fn render_chart(
 
     // 6. Render backgrounds
     let painter = ui.painter();
-    painter.rect_filled(plot_rect, 0.0, BG_COLOR);
-    painter.rect_filled(price_axis_rect, 0.0, AXIS_BG);
-    painter.rect_filled(time_axis_rect, 0.0, AXIS_BG);
+    painter.rect_filled(plot_rect, 0.0, palette.plot_bg);
+    painter.rect_filled(price_axis_rect, 0.0, palette.panel_bg);
+    painter.rect_filled(time_axis_rect, 0.0, palette.panel_bg);
     painter.rect_filled(
         Rect::from_min_max(
             Pos2::new(plot_rect.right(), plot_rect.bottom()),
             total_rect.max,
         ),
         0.0,
-        AXIS_BG,
+        palette.panel_bg,
     );
 
     let plot_painter = painter.with_clip_rect(plot_rect);
 
-    // 7. Gridlines & Axis Ticks
+    // 7. Gridlines, Watermark & Axis Ticks
     draw_price_grid_and_axis(
         &plot_painter,
         painter,
         plot_rect,
         price_axis_rect,
         &transform,
+        palette,
     );
     draw_time_grid_and_axis(
         &plot_painter,
@@ -494,18 +491,50 @@ pub fn render_chart(
         plot_rect,
         time_axis_rect,
         &transform,
+        palette,
     );
 
-    // 8. Volume & Candlesticks
-    draw_candles_and_volume(&plot_painter, plot_rect, candles, &transform, interval_ms);
+    plot_painter.text(
+        plot_rect.center(),
+        Align2::CENTER_CENTER,
+        format!("{} · {}", symbol, tf.as_str()),
+        FontId::proportional(38.0),
+        palette.watermark,
+    );
+
+    // 8. Volume & Candlesticks (or clean empty state)
+    if candles.is_empty() {
+        let msg = match status {
+            ConnectionStatus::Connecting => format!("正在加载 {symbol} 永续合约行情..."),
+            ConnectionStatus::Error(_) => "连接失败，请点击右上角「代理」配置后重连".to_string(),
+            _ => format!("暂无 {symbol} K 线数据"),
+        };
+        plot_painter.text(
+            Pos2::new(plot_rect.center().x, plot_rect.center().y + 38.0),
+            Align2::CENTER_CENTER,
+            msg,
+            FontId::proportional(13.0),
+            palette.text_muted,
+        );
+    } else {
+        draw_candles_and_volume(
+            &plot_painter,
+            plot_rect,
+            candles,
+            &transform,
+            interval_ms,
+            candle_style,
+            palette,
+        );
+    }
 
     // 9. Live price horizontal dashed line + right-axis badge + countdown
     if let Some(last) = candles.last() {
         let live_y = transform.price_to_y(last.close);
         let live_color = if last.close >= last.open {
-            BULL_COLOR
+            palette.bull
         } else {
-            BEAR_COLOR
+            palette.bear
         };
         if live_y >= plot_rect.top() && live_y <= plot_rect.bottom() {
             plot_painter.extend(Shape::dashed_line(
@@ -546,6 +575,7 @@ pub fn render_chart(
             d,
             &transform,
             selected,
+            palette,
         );
     }
 
@@ -584,16 +614,17 @@ pub fn render_chart(
                 &preview,
                 &transform,
                 true,
+                palette,
             );
         }
     }
 
     if let Some((start, end)) = state.measure {
-        draw_measure_overlay(&plot_painter, start, end, &transform, interval_ms);
+        draw_measure_overlay(&plot_painter, start, end, &transform, interval_ms, palette);
     }
 
     if let Some(ring_pos) = snapped_ring {
-        plot_painter.circle_stroke(ring_pos, 5.5, Stroke::new(1.5_f32, Color32::from_rgb(0, 229, 255)));
+        plot_painter.circle_stroke(ring_pos, 5.5, Stroke::new(1.5_f32, palette.magnet_ring));
     }
 
     // 11. Crosshair & Top-left OHLC HUD
@@ -614,7 +645,7 @@ pub fn render_chart(
                     Pos2::new(cross_x, plot_rect.top()),
                     Pos2::new(cross_x, plot_rect.bottom()),
                 ],
-                Stroke::new(1.0_f32, CROSSHAIR_COLOR),
+                Stroke::new(1.0_f32, palette.crosshair),
                 4.0,
                 4.0,
             ));
@@ -623,7 +654,7 @@ pub fn render_chart(
                     Pos2::new(plot_rect.left(), pos.y),
                     Pos2::new(plot_rect.right(), pos.y),
                 ],
-                Stroke::new(1.0_f32, CROSSHAIR_COLOR),
+                Stroke::new(1.0_f32, palette.crosshair),
                 4.0,
                 4.0,
             ));
@@ -633,15 +664,15 @@ pub fn render_chart(
                 price_axis_rect,
                 pos.y,
                 &format_price(cross_price),
-                Color32::from_rgb(54, 60, 78),
-                Color32::WHITE,
+                palette.crosshair_badge_bg,
+                palette.crosshair_badge_fg,
                 18.0,
             );
-            draw_time_badge(painter, time_axis_rect, cross_x, cross_ts);
+            draw_time_badge(painter, time_axis_rect, cross_x, cross_ts, palette);
         }
     }
 
-    draw_ohlc_hud(&plot_painter, plot_rect, symbol, tf, hud_candle);
+    draw_ohlc_hud(&plot_painter, plot_rect, symbol, tf, hud_candle, palette);
 
     // Axis separator lines
     painter.line_segment(
@@ -649,14 +680,14 @@ pub fn render_chart(
             Pos2::new(plot_rect.right(), total_rect.top()),
             Pos2::new(plot_rect.right(), total_rect.bottom()),
         ],
-        Stroke::new(1.0_f32, GRID_COLOR),
+        Stroke::new(1.0_f32, palette.border),
     );
     painter.line_segment(
         [
             Pos2::new(total_rect.left(), plot_rect.bottom()),
             Pos2::new(total_rect.right(), plot_rect.bottom()),
         ],
-        Stroke::new(1.0_f32, GRID_COLOR),
+        Stroke::new(1.0_f32, palette.border),
     );
 
     // 12. Right-click drawing property popup
@@ -718,6 +749,7 @@ fn draw_price_grid_and_axis(
     plot_rect: Rect,
     axis_rect: Rect,
     transform: &ChartTransform,
+    palette: &ThemePalette,
 ) {
     let range = (transform.viewport.p_max - transform.viewport.p_min).max(1e-9);
     let step = nice_step(range, (plot_rect.height() / 65.0).max(3.0) as usize);
@@ -731,14 +763,14 @@ fn draw_price_grid_and_axis(
             if y >= plot_rect.top() + 8.0 && y <= plot_rect.bottom() - 8.0 {
                 plot_painter.line_segment(
                     [Pos2::new(plot_rect.left(), y), Pos2::new(plot_rect.right(), y)],
-                    Stroke::new(1.0_f32, GRID_COLOR),
+                    Stroke::new(1.0_f32, palette.grid),
                 );
                 painter.text(
                     Pos2::new(axis_rect.left() + 6.0, y),
                     Align2::LEFT_CENTER,
                     format_price(price),
                     FontId::monospace(11.0),
-                    AXIS_TEXT,
+                    palette.text_secondary,
                 );
             }
         }
@@ -752,6 +784,7 @@ fn draw_time_grid_and_axis(
     plot_rect: Rect,
     axis_rect: Rect,
     transform: &ChartTransform,
+    palette: &ThemePalette,
 ) {
     let span_ms = (transform.viewport.t_max - transform.viewport.t_min).max(60_000.0);
     let target = (plot_rect.width() / 115.0).max(3.0);
@@ -785,7 +818,7 @@ fn draw_time_grid_and_axis(
         if x >= plot_rect.left() + 24.0 && x <= plot_rect.right() - 24.0 {
             plot_painter.line_segment(
                 [Pos2::new(x, plot_rect.top()), Pos2::new(x, plot_rect.bottom())],
-                Stroke::new(1.0_f32, GRID_COLOR),
+                Stroke::new(1.0_f32, palette.grid),
             );
             let label = format_axis_time(ts as i64, span_ms);
             painter.text(
@@ -793,7 +826,7 @@ fn draw_time_grid_and_axis(
                 Align2::CENTER_CENTER,
                 label,
                 FontId::monospace(11.0),
-                AXIS_TEXT,
+                palette.text_secondary,
             );
         }
         ts += step;
@@ -820,6 +853,8 @@ fn draw_candles_and_volume(
     candles: &[Candle],
     transform: &ChartTransform,
     interval_ms: i64,
+    candle_style: CandleStyle,
+    palette: &ThemePalette,
 ) {
     if candles.is_empty() {
         return;
@@ -849,7 +884,7 @@ fn draw_candles_and_volume(
         }
         let x = transform.time_to_x(t);
         let is_bull = c.close >= c.open;
-        let color = if is_bull { BULL_COLOR } else { BEAR_COLOR };
+        let color = if is_bull { palette.bull } else { palette.bear };
 
         if max_vol > 0.0 {
             let vh = ((c.volume / max_vol) as f32 * vol_max_h).max(1.0);
@@ -857,7 +892,8 @@ fn draw_candles_and_volume(
                 Pos2::new(x - half_w, plot_rect.bottom() - vh),
                 Pos2::new(x + half_w, plot_rect.bottom()),
             );
-            painter.rect_filled(vol_rect, 0.0, color.linear_multiply(0.28));
+            let vol_color = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 56);
+            painter.rect_filled(vol_rect, 0.0, vol_color);
         }
 
         let y_high = transform.price_to_y(c.high);
@@ -865,14 +901,38 @@ fn draw_candles_and_volume(
         let y_open = transform.price_to_y(c.open);
         let y_close = transform.price_to_y(c.close);
 
-        painter.line_segment([Pos2::new(x, y_high), Pos2::new(x, y_low)], Stroke::new(1.0_f32, color));
         let top = y_open.min(y_close);
         let bottom = y_open.max(y_close).max(top + 1.0);
         let body = Rect::from_min_max(Pos2::new(x - half_w, top), Pos2::new(x + half_w, bottom));
-        painter.rect_filled(body, 0.0, color);
+
+        let hollow =
+            candle_style == CandleStyle::Hollow && is_bull && half_w >= 1.5 && (bottom - top) >= 2.0;
+        if hollow {
+            if y_high < top {
+                painter.line_segment(
+                    [Pos2::new(x, y_high), Pos2::new(x, top)],
+                    Stroke::new(1.0_f32, color),
+                );
+            }
+            if y_low > bottom {
+                painter.line_segment(
+                    [Pos2::new(x, bottom), Pos2::new(x, y_low)],
+                    Stroke::new(1.0_f32, color),
+                );
+            }
+            painter.rect_filled(body, 0.0, palette.plot_bg);
+            painter.rect_stroke(body, 0.0, Stroke::new(1.2_f32, color));
+        } else {
+            painter.line_segment(
+                [Pos2::new(x, y_high), Pos2::new(x, y_low)],
+                Stroke::new(1.0_f32, color),
+            );
+            painter.rect_filled(body, 0.0, color);
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_single_drawing(
     plot_painter: &egui::Painter,
     painter: &egui::Painter,
@@ -881,6 +941,7 @@ fn draw_single_drawing(
     d: &Drawing,
     transform: &ChartTransform,
     selected: bool,
+    palette: &ThemePalette,
 ) {
     let color = d.style.color32();
     let stroke = Stroke::new(
@@ -917,7 +978,7 @@ fn draw_single_drawing(
                     y,
                     &format_price(*price),
                     color,
-                    Color32::BLACK,
+                    contrast_fg(color),
                     18.0,
                 );
             }
@@ -995,13 +1056,21 @@ fn draw_single_drawing(
             let tp_rect = Rect::from_two_pos(Pos2::new(x0, y_entry), Pos2::new(x1, y_tp));
             let sl_rect = Rect::from_two_pos(Pos2::new(x0, y_entry), Pos2::new(x1, y_sl));
 
-            plot_painter.rect_filled(tp_rect, 0.0, Color32::from_rgba_unmultiplied(38, 166, 154, 52));
-            plot_painter.rect_filled(sl_rect, 0.0, Color32::from_rgba_unmultiplied(239, 83, 80, 52));
-            plot_painter.rect_stroke(tp_rect, 0.0, Stroke::new(1.0_f32, BULL_COLOR));
-            plot_painter.rect_stroke(sl_rect, 0.0, Stroke::new(1.0_f32, BEAR_COLOR));
+            plot_painter.rect_filled(
+                tp_rect,
+                0.0,
+                Color32::from_rgba_unmultiplied(palette.bull.r(), palette.bull.g(), palette.bull.b(), 44),
+            );
+            plot_painter.rect_filled(
+                sl_rect,
+                0.0,
+                Color32::from_rgba_unmultiplied(palette.bear.r(), palette.bear.g(), palette.bear.b(), 44),
+            );
+            plot_painter.rect_stroke(tp_rect, 0.0, Stroke::new(1.0_f32, palette.bull));
+            plot_painter.rect_stroke(sl_rect, 0.0, Stroke::new(1.0_f32, palette.bear));
             plot_painter.line_segment(
                 [Pos2::new(x0, y_entry), Pos2::new(x1, y_entry)],
-                Stroke::new(1.4_f32, Color32::from_rgb(209, 212, 220)),
+                Stroke::new(1.4_f32, palette.position_entry_line),
             );
 
             let m = calc_position_metrics(*is_long, entry.price, *stop_price, *target_price, *risk_usdt);
@@ -1010,21 +1079,22 @@ fn draw_single_drawing(
                 "{side} | R:R {:.2} | TP +{:.2}% | SL -{:.2}% | 建议仓位 {:.0} U ({:.4})",
                 m.rr_ratio, m.target_pct, m.stop_pct, m.position_usdt, m.qty
             );
-            let label_pos = Pos2::new(x0.min(x1) + 6.0, y_entry - 4.0);
-            plot_painter.text(
-                label_pos,
-                Align2::LEFT_BOTTOM,
+            let galley = plot_painter.layout_no_wrap(
                 label,
                 FontId::proportional(11.5),
-                Color32::WHITE,
+                palette.position_label_fg,
             );
+            let pill_min = Pos2::new(x0.min(x1) + 4.0, y_entry - galley.size().y - 8.0);
+            let pill_rect = Rect::from_min_size(pill_min, galley.size() + Vec2::new(10.0, 4.0));
+            plot_painter.rect_filled(pill_rect, Rounding::same(4.0), palette.position_label_bg);
+            plot_painter.galley(pill_rect.min + Vec2::new(5.0, 2.0), galley, palette.position_label_fg);
         }
     }
 
     if selected {
         for h in d.handles(transform) {
-            plot_painter.circle_filled(h, 4.5, Color32::WHITE);
-            plot_painter.circle_stroke(h, 4.5, Stroke::new(1.5_f32, Color32::from_rgb(41, 98, 255)));
+            plot_painter.circle_filled(h, 4.5, palette.handle_fill);
+            plot_painter.circle_stroke(h, 4.5, Stroke::new(1.5_f32, palette.handle_stroke));
         }
     }
 }
@@ -1043,6 +1113,7 @@ fn draw_measure_overlay(
     end: Anchor,
     transform: &ChartTransform,
     interval_ms: i64,
+    palette: &ThemePalette,
 ) {
     let a = transform.data_to_screen(start.ts_ms, start.price);
     let b = transform.data_to_screen(end.ts_ms, end.price);
@@ -1050,8 +1121,12 @@ fn draw_measure_overlay(
     let dp = end.price - start.price;
     let pct = (dp / start.price.max(1e-9)) * 100.0;
     let is_up = dp >= 0.0;
-    let accent = if is_up { BULL_COLOR } else { BEAR_COLOR };
-    painter.rect_filled(rect, 0.0, accent.linear_multiply(0.18));
+    let accent = if is_up { palette.bull } else { palette.bear };
+    painter.rect_filled(
+        rect,
+        0.0,
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36),
+    );
     painter.rect_stroke(rect, 0.0, Stroke::new(1.2_f32, accent));
 
     let dt_ms = (end.ts_ms - start.ts_ms).abs();
@@ -1074,7 +1149,7 @@ fn draw_measure_overlay(
     let box_pos = Pos2::new(rect.center().x, rect.bottom() + 14.0);
     let galley = painter.layout_no_wrap(text, FontId::proportional(11.5), Color32::WHITE);
     let bg = Rect::from_center_size(box_pos, galley.size() + Vec2::new(12.0, 8.0));
-    painter.rect_filled(bg, 4.0, accent.linear_multiply(0.9));
+    painter.rect_filled(bg, Rounding::same(5.0), accent);
     painter.galley(bg.min + Vec2::new(6.0, 4.0), galley, Color32::WHITE);
 }
 
@@ -1088,10 +1163,10 @@ fn draw_price_badge(
     height: f32,
 ) {
     let rect = Rect::from_min_max(
-        Pos2::new(axis_rect.left() + 1.0, y - height * 0.5),
-        Pos2::new(axis_rect.right() - 1.0, y + height * 0.5),
+        Pos2::new(axis_rect.left() + 2.0, y - height * 0.5),
+        Pos2::new(axis_rect.right() - 2.0, y + height * 0.5),
     );
-    painter.rect_filled(rect, 2.0, bg);
+    painter.rect_filled(rect, Rounding::same(3.0), bg);
     painter.text(
         Pos2::new(rect.left() + 5.0, rect.center().y),
         Align2::LEFT_CENTER,
@@ -1101,7 +1176,13 @@ fn draw_price_badge(
     );
 }
 
-fn draw_time_badge(painter: &egui::Painter, axis_rect: Rect, x: f32, ts_ms: i64) {
+fn draw_time_badge(
+    painter: &egui::Painter,
+    axis_rect: Rect,
+    x: f32,
+    ts_ms: i64,
+    palette: &ThemePalette,
+) {
     let label = Local
         .timestamp_millis_opt(ts_ms)
         .single()
@@ -1111,13 +1192,13 @@ fn draw_time_badge(painter: &egui::Painter, axis_rect: Rect, x: f32, ts_ms: i64)
         Pos2::new(x, axis_rect.center().y),
         Vec2::new(92.0, axis_rect.height() - 4.0),
     );
-    painter.rect_filled(rect, 2.0, Color32::from_rgb(54, 60, 78));
+    painter.rect_filled(rect, Rounding::same(3.0), palette.crosshair_badge_bg);
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
         FontId::monospace(10.5),
-        Color32::WHITE,
+        palette.crosshair_badge_fg,
     );
 }
 
@@ -1127,33 +1208,59 @@ fn draw_ohlc_hud(
     symbol: &str,
     tf: Timeframe,
     candle: Option<Candle>,
+    palette: &ThemePalette,
 ) {
-    let mut text = format!("{} · {} · Binance 永续", symbol, tf.as_str());
-    let mut color = Color32::from_rgb(209, 212, 220);
-    if let Some(c) = candle {
+    let header = format!("{} · {} · Binance 永续", symbol, tf.as_str());
+    let (metrics, val_color) = if let Some(c) = candle {
         let chg = ((c.close - c.open) / c.open.max(1e-9)) * 100.0;
-        color = if c.close >= c.open {
-            BULL_COLOR
+        let col = if c.close >= c.open {
+            palette.bull
         } else {
-            BEAR_COLOR
+            palette.bear
         };
-        text.push_str(&format!(
-            "   开 {}  高 {}  低 {}  收 {} ({:+.2}%)  量 {}",
-            format_price(c.open),
-            format_price(c.high),
-            format_price(c.low),
-            format_price(c.close),
-            chg,
-            format_volume(c.volume)
-        ));
-    }
-    painter.text(
+        (
+            format!(
+                "开 {}   高 {}   低 {}   收 {}  ({:+.2}%)   量 {}",
+                format_price(c.open),
+                format_price(c.high),
+                format_price(c.low),
+                format_price(c.close),
+                chg,
+                format_volume(c.volume)
+            ),
+            col,
+        )
+    } else {
+        (String::new(), palette.text_secondary)
+    };
+
+    let head_galley =
+        painter.layout_no_wrap(header, FontId::proportional(12.5), palette.text_primary);
+    let metrics_galley =
+        painter.layout_no_wrap(metrics, FontId::monospace(11.5), val_color);
+
+    let gap = if metrics_galley.size().x > 0.0 { 12.0 } else { 0.0 };
+    let total_w = head_galley.size().x + gap + metrics_galley.size().x + 20.0;
+    let total_h = head_galley.size().y.max(metrics_galley.size().y) + 10.0;
+    let bg_rect = Rect::from_min_size(
         Pos2::new(plot_rect.left() + 10.0, plot_rect.top() + 8.0),
-        Align2::LEFT_TOP,
-        text,
-        FontId::proportional(12.5),
-        color,
+        Vec2::new(total_w, total_h),
     );
+    painter.rect_filled(bg_rect, Rounding::same(6.0), palette.hud_bg);
+    painter.rect_stroke(bg_rect, Rounding::same(6.0), Stroke::new(1.0_f32, palette.border));
+
+    let head_pos = Pos2::new(
+        bg_rect.left() + 10.0,
+        bg_rect.center().y - head_galley.size().y * 0.5,
+    );
+    let metrics_pos = Pos2::new(
+        head_pos.x + head_galley.size().x + gap,
+        bg_rect.center().y - metrics_galley.size().y * 0.5,
+    );
+    painter.galley(head_pos, head_galley, palette.text_primary);
+    if gap > 0.0 {
+        painter.galley(metrics_pos, metrics_galley, val_color);
+    }
 }
 
 fn render_drawing_popup(

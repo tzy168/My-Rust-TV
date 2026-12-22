@@ -5,12 +5,13 @@ mod binance;
 mod chart_widget;
 mod drawing;
 mod model;
+mod theme;
 mod transform;
 
 use app::MyRustTvApp;
-use egui::{FontData, FontDefinitions, FontFamily, Visuals};
+use egui::{FontData, FontDefinitions, FontFamily};
 
-fn setup_fonts_and_style(ctx: &egui::Context) {
+fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let candidates = [
         r"C:\Windows\Fonts\msyh.ttc",
@@ -36,11 +37,6 @@ fn setup_fonts_and_style(ctx: &egui::Context) {
         }
     }
     ctx.set_fonts(fonts);
-
-    let mut visuals = Visuals::dark();
-    visuals.panel_fill = egui::Color32::from_rgb(24, 28, 39);
-    visuals.window_fill = egui::Color32::from_rgb(30, 34, 45);
-    ctx.set_visuals(visuals);
 }
 
 fn main() -> eframe::Result<()> {
@@ -56,7 +52,7 @@ fn main() -> eframe::Result<()> {
         "My-Rust-TV",
         options,
         Box::new(|cc| {
-            setup_fonts_and_style(&cc.egui_ctx);
+            setup_fonts(&cc.egui_ctx);
             Ok(Box::new(MyRustTvApp::new()))
         }),
     )

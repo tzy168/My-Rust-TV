@@ -1,3 +1,4 @@
+use crate::theme::{CandleStyle, ThemeMode};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -125,6 +126,8 @@ pub struct AppConfig {
     pub log_scale: bool,
     pub magnet_enabled: bool,
     pub default_risk_usdt: f64,
+    pub theme: ThemeMode,
+    pub candle_style: CandleStyle,
 }
 
 impl Default for AppConfig {
@@ -141,6 +144,8 @@ impl Default for AppConfig {
             log_scale: false,
             magnet_enabled: false,
             default_risk_usdt: 100.0,
+            theme: ThemeMode::Dark,
+            candle_style: CandleStyle::Solid,
         }
     }
 }
@@ -262,5 +267,24 @@ mod tests {
             assert_eq!(combined & tf.bit(), 0);
             combined |= tf.bit();
         }
+    }
+
+    #[test]
+    fn test_config_backward_compat_defaults() {
+        let old_json = r#"{"symbol":"ETHUSDT","timeframe":"H1","proxy_url":"","log_scale":true,"magnet_enabled":false,"default_risk_usdt":50.0}"#;
+        let cfg: AppConfig = serde_json::from_str(old_json).expect("should deserialize old config");
+        assert_eq!(cfg.symbol, "ETHUSDT");
+        assert_eq!(cfg.theme, ThemeMode::Dark);
+        assert_eq!(cfg.candle_style, CandleStyle::Solid);
+
+        let updated = AppConfig {
+            theme: ThemeMode::Light,
+            candle_style: CandleStyle::Hollow,
+            ..cfg
+        };
+        let serialized = serde_json::to_string(&updated).expect("serialize");
+        let loaded: AppConfig = serde_json::from_str(&serialized).expect("roundtrip");
+        assert_eq!(loaded.theme, ThemeMode::Light);
+        assert_eq!(loaded.candle_style, CandleStyle::Hollow);
     }
 }
