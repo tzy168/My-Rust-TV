@@ -6,6 +6,50 @@ use crate::transform::{nice_step, ChartTransform};
 use chrono::{DateTime, Local, TimeZone};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Rounding, Shape, Stroke, Vec2};
 
+fn clip_segment_to_rect(a: Pos2, b: Pos2, rect: Rect) -> Option<(Pos2, Pos2)> {
+    if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() {
+        return None;
+    }
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let mut t0 = 0.0_f32;
+    let mut t1 = 1.0_f32;
+    let checks = [
+        (-dx, a.x - rect.left()),
+        (dx, rect.right() - a.x),
+        (-dy, a.y - rect.top()),
+        (dy, rect.bottom() - a.y),
+    ];
+    for (p, q) in checks {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    Some((
+        Pos2::new(a.x + t0 * dx, a.y + t0 * dy),
+        Pos2::new(a.x + t1 * dx, a.y + t1 * dy),
+    ))
+}
+
 pub fn draw_dashed_segment(
     painter: &egui::Painter,
     a: Pos2,
@@ -14,7 +58,14 @@ pub fn draw_dashed_segment(
     dash: f32,
     gap: f32,
 ) {
-    painter.extend(Shape::dashed_line(&[a, b], stroke, dash, gap));
+    let bounds = painter.clip_rect().expand(dash + gap + 16.0);
+    let Some((ca, cb)) = clip_segment_to_rect(a, b, bounds) else {
+        return;
+    };
+    if ca.distance(cb) < 0.5 {
+        return;
+    }
+    painter.extend(Shape::dashed_line(&[ca, cb], stroke, dash, gap));
 }
 
 pub fn position_close_btn_rect(plot_rect: Rect, y: f32) -> Rect {
@@ -302,26 +353,33 @@ pub fn draw_single_drawing(
             end,
             show_midline,
         } => {
-            let rect = Rect::from_two_pos(
+            let raw_rect = Rect::from_two_pos(
                 transform.data_to_screen(start.ts_ms, start.price),
                 transform.data_to_screen(end.ts_ms, end.price),
             );
+            let visible_bounds = plot_rect.expand(80.0);
+            if !raw_rect.intersects(visible_bounds) {
+                return;
+            }
+            let rect = raw_rect.intersect(visible_bounds);
             plot_painter.rect_filled(rect, 0.0, d.style.fill32());
             plot_painter.rect_stroke(rect, 0.0, stroke);
             if *show_midline {
-                let mid_y = rect.center().y;
-                draw_dashed_segment(
-                    plot_painter,
-                    Pos2::new(rect.left(), mid_y),
-                    Pos2::new(rect.right(), mid_y),
-                    Stroke::new(1.0_f32, color.linear_multiply(0.8)),
-                    4.0,
-                    4.0,
-                );
+                let mid_y = raw_rect.center().y;
+                if mid_y >= plot_rect.top() && mid_y <= plot_rect.bottom() {
+                    draw_dashed_segment(
+                        plot_painter,
+                        Pos2::new(rect.left(), mid_y),
+                        Pos2::new(rect.right(), mid_y),
+                        Stroke::new(1.0_f32, color.linear_multiply(0.8)),
+                        4.0,
+                        4.0,
+                    );
+                }
             }
             if !d.note.is_empty() {
                 plot_painter.text(
-                    Pos2::new(rect.left() + 6.0, rect.top() + 4.0),
+                    Pos2::new(raw_rect.left() + 6.0, raw_rect.top() + 4.0),
                     Align2::LEFT_TOP,
                     &d.note,
                     FontId::proportional(12.0),
@@ -398,9 +456,9 @@ pub fn draw_single_drawing(
 
 fn draw_styled_line(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke, dashed: bool) {
     if dashed {
-        painter.extend(Shape::dashed_line(&[a, b], stroke, 6.0, 4.0));
-    } else {
-        painter.line_segment([a, b], stroke);
+        draw_dashed_segment(painter, a, b, stroke, 6.0, 4.0);
+    } else if let Some((ca, cb)) = clip_segment_to_rect(a, b, painter.clip_rect().expand(24.0)) {
+        painter.line_segment([ca, cb], stroke);
     }
 }
 
@@ -465,13 +523,14 @@ pub fn draw_price_badge(
     fg: Color32,
     height: f32,
 ) {
+    let clamped_y = y.clamp(axis_rect.top() + height * 0.5, axis_rect.bottom() - height * 0.5);
     let rect = Rect::from_min_max(
-        Pos2::new(axis_rect.left() + 2.0, y - height * 0.5),
-        Pos2::new(axis_rect.right() - 2.0, y + height * 0.5),
+        Pos2::new(axis_rect.left() + 1.0, clamped_y - height * 0.5),
+        Pos2::new(axis_rect.right() - 1.0, clamped_y + height * 0.5),
     );
-    painter.rect_filled(rect, Rounding::same(3.0), bg);
+    painter.rect_filled(rect, Rounding::same(2.0), bg);
     painter.text(
-        Pos2::new(rect.left() + 5.0, rect.center().y),
+        Pos2::new(rect.left() + 6.0, rect.center().y),
         Align2::LEFT_CENTER,
         text,
         FontId::monospace(10.5),
@@ -491,11 +550,13 @@ pub fn draw_time_badge(
         .single()
         .map(|d| d.format("%m-%d %H:%M").to_string())
         .unwrap_or_default();
+    let w = 90.0_f32;
+    let cx = x.clamp(axis_rect.left() + w * 0.5 + 1.0, axis_rect.right() - w * 0.5 - 1.0);
     let rect = Rect::from_center_size(
-        Pos2::new(x, axis_rect.center().y),
-        Vec2::new(92.0, axis_rect.height() - 4.0),
+        Pos2::new(cx, axis_rect.center().y),
+        Vec2::new(w, axis_rect.height() - 4.0),
     );
-    painter.rect_filled(rect, Rounding::same(3.0), palette.crosshair_badge_bg);
+    painter.rect_filled(rect, Rounding::same(2.0), palette.crosshair_badge_bg);
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -513,64 +574,69 @@ pub fn draw_ohlc_hud(
     candle: Option<Candle>,
     palette: &ThemePalette,
 ) {
-    let header = format!("{symbol} · {} · Binance 永续", tf.as_str());
-    let (metrics, val_color) = if let Some(c) = candle {
-        let chg = ((c.close - c.open) / c.open.max(1e-9)) * 100.0;
-        let col = if c.close >= c.open {
-            palette.bull
-        } else {
-            palette.bear
-        };
-        (
-            format!(
-                "开 {}   高 {}   低 {}   收 {}  ({:+.2}%)   量 {}",
-                format_price(c.open),
-                format_price(c.high),
-                format_price(c.low),
-                format_price(c.close),
-                chg,
-                format_volume(c.volume)
-            ),
-            col,
-        )
-    } else {
-        (String::new(), palette.text_secondary)
-    };
+    // TradingView-style clean translucent legend row with colored OHLC values
+    let title = format!("{symbol} · {} · Binance 永续", tf.as_str());
+    let title_g = painter.layout_no_wrap(title, FontId::proportional(13.0), palette.text_primary);
 
-    let head_galley =
-        painter.layout_no_wrap(header, FontId::proportional(12.5), palette.text_primary);
-    let metrics_galley = painter.layout_no_wrap(metrics, FontId::monospace(11.5), val_color);
+    let mut row_w = title_g.size().x;
+    let mut row_h = title_g.size().y;
+    let mut segments: Vec<(std::sync::Arc<egui::Galley>, Color32, f32)> = Vec::new();
+    let sep = 10.0_f32;
 
-    let gap = if metrics_galley.size().x > 0.0 {
-        12.0
-    } else {
-        0.0
-    };
+    if let Some(c) = candle {
+        let chg = c.close - c.open;
+        let pct = (chg / c.open.max(1e-9)) * 100.0;
+        let val_col = if chg >= 0.0 { palette.bull } else { palette.bear };
+        let pairs: Vec<(&str, String, Color32)> = vec![
+            ("开 ", format_price(c.open), val_col),
+            ("高 ", format_price(c.high), val_col),
+            ("低 ", format_price(c.low), val_col),
+            ("收 ", format_price(c.close), val_col),
+            ("", format!("{:+.2}%", pct), val_col),
+            ("量 ", format_volume(c.volume), palette.text_secondary),
+        ];
+        row_w += sep;
+        let total_pairs = pairs.len();
+        for (idx, (lbl, val, col)) in pairs.into_iter().enumerate() {
+            let trail = if idx + 1 < total_pairs { 8.0 } else { 0.0 };
+            if !lbl.is_empty() {
+                let lg = painter.layout_no_wrap(
+                    lbl.to_string(),
+                    FontId::proportional(11.5),
+                    palette.text_secondary,
+                );
+                row_w += lg.size().x;
+                row_h = row_h.max(lg.size().y);
+                segments.push((lg, palette.text_secondary, 0.0));
+            }
+            let vg = painter.layout_no_wrap(val, FontId::monospace(11.5), col);
+            row_w += vg.size().x + trail;
+            row_h = row_h.max(vg.size().y);
+            segments.push((vg, col, trail));
+        }
+    }
+
     let bg_rect = Rect::from_min_size(
-        Pos2::new(plot_rect.left() + 10.0, plot_rect.top() + 8.0),
-        Vec2::new(
-            head_galley.size().x + gap + metrics_galley.size().x + 20.0,
-            head_galley.size().y.max(metrics_galley.size().y) + 10.0,
-        ),
+        Pos2::new(plot_rect.left() + 8.0, plot_rect.top() + 6.0),
+        Vec2::new(row_w + 14.0, row_h + 6.0),
     );
-    painter.rect_filled(bg_rect, Rounding::same(6.0), palette.hud_bg);
-    painter.rect_stroke(
-        bg_rect,
-        Rounding::same(6.0),
-        Stroke::new(1.0_f32, palette.border),
-    );
+    painter.rect_filled(bg_rect, Rounding::same(4.0), palette.hud_bg);
 
-    let head_pos = Pos2::new(
-        bg_rect.left() + 10.0,
-        bg_rect.center().y - head_galley.size().y * 0.5,
+    let mut x = bg_rect.left() + 7.0;
+    let cy = bg_rect.center().y;
+    let title_w = title_g.size().x;
+    painter.galley(
+        Pos2::new(x, cy - title_g.size().y * 0.5),
+        title_g,
+        palette.text_primary,
     );
-    let metrics_pos = Pos2::new(
-        head_pos.x + head_galley.size().x + gap,
-        bg_rect.center().y - metrics_galley.size().y * 0.5,
-    );
-    painter.galley(head_pos, head_galley, palette.text_primary);
-    if gap > 0.0 {
-        painter.galley(metrics_pos, metrics_galley, val_color);
+    x += title_w + sep;
+
+    for (g, col, trail) in segments {
+        let gw = g.size().x;
+        let gh = g.size().y;
+        painter.galley(Pos2::new(x, cy - gh * 0.5), g, col);
+        x += gw + trail;
     }
 }
 

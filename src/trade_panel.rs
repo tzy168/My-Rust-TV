@@ -1,5 +1,8 @@
 use crate::model::{format_price, AppConfig};
-use crate::theme::{pill_button, ThemePalette};
+use crate::theme::{
+    accent_button, ghost_button, tv_inline_number_field, tv_input_field, underline_tab,
+    ThemePalette,
+};
 use crate::trading::{
     AccountBalance, OpenOrder, OrderSide, OrderType, PlaceOrderRequest, PositionInfo,
     TradeConnectionStatus,
@@ -64,7 +67,6 @@ impl OrderTicketState {
 
 #[derive(Default)]
 pub struct ApiModalState {
-    pub open: bool,
     pub api_key_input: String,
     pub api_secret_input: String,
     pub status_msg: String,
@@ -92,27 +94,6 @@ fn parse_pos_f64(text: &str) -> Option<f64> {
     text.trim().parse::<f64>().ok().filter(|&v| v > 0.0)
 }
 
-fn labeled_mono_input(
-    ui: &mut egui::Ui,
-    label: &str,
-    text: &mut String,
-    hint: &str,
-    font_size: f32,
-    palette: &ThemePalette,
-) {
-    ui.label(
-        RichText::new(label)
-            .size(11.5)
-            .color(palette.text_secondary),
-    );
-    ui.add(
-        egui::TextEdit::singleline(text)
-            .desired_width(ui.available_width())
-            .font(egui::FontId::monospace(font_size))
-            .hint_text(hint),
-    );
-}
-
 fn balance_row(
     ui: &mut egui::Ui,
     label: &str,
@@ -121,7 +102,7 @@ fn balance_row(
     palette: &ThemePalette,
 ) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(11.0).color(palette.text_muted));
+        ui.label(RichText::new(label).size(11.0).color(palette.text_secondary));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(RichText::new(val).monospace().size(11.5).color(color));
         });
@@ -147,7 +128,7 @@ pub fn render_order_ticket(
     egui::SidePanel::right("order_ticket")
         .frame(frame)
         .resizable(false)
-        .exact_width(248.0)
+        .exact_width(256.0)
         .show_separator_line(false)
         .show(ctx, |ui| {
             let rect = ui.max_rect();
@@ -161,43 +142,54 @@ pub fn render_order_ticket(
 
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!("{symbol} 交易"))
+                    RichText::new(symbol)
                         .size(13.5)
                         .strong()
                         .color(palette.text_primary),
                 );
+                ui.label(
+                    RichText::new("永续")
+                        .size(10.5)
+                        .color(palette.text_muted),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let mode_txt = if hedge_mode { "双向" } else { "单向" };
-                    ui.label(RichText::new(mode_txt).size(11.0).color(palette.text_muted));
+                    let mode_txt = if hedge_mode { "双向持仓" } else { "单向持仓" };
+                    ui.label(RichText::new(mode_txt).size(10.5).color(palette.text_muted));
                 });
             });
 
             if *trade_status != TradeConnectionStatus::Synced {
-                ui.add_space(6.0);
-                if ui
-                    .add_sized(
-                        Vec2::new(ui.available_width(), 28.0),
-                        egui::Button::new("配置 Binance API 密钥")
-                            .fill(palette.active_fill)
-                            .stroke(Stroke::new(1.0_f32, palette.active_text))
-                            .rounding(Rounding::same(6.0)),
-                    )
-                    .clicked()
-                {
-                    action = Some(TicketAction::OpenApiModal);
-                }
+                ui.add_space(8.0);
+                Frame::none()
+                    .fill(palette.surface_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.border))
+                    .rounding(Rounding::same(6.0))
+                    .inner_margin(Margin::same(8.0))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("尚未连接 Binance 实盘账户")
+                                .size(11.5)
+                                .color(palette.text_secondary),
+                        );
+                        ui.add_space(6.0);
+                        if accent_button(ui, "去设置 API 密钥", ui.available_width(), 26.0, palette)
+                            .clicked()
+                        {
+                            action = Some(TicketAction::OpenApiModal);
+                        }
+                    });
             }
 
             if let Some(usdt) = balances.iter().find(|b| b.asset == "USDT") {
-                ui.add_space(6.0);
-                egui::Frame::none()
+                ui.add_space(8.0);
+                Frame::none()
                     .fill(palette.surface_bg)
-                    .rounding(Rounding::same(6.0))
+                    .rounding(Rounding::same(4.0))
                     .inner_margin(Margin::symmetric(8.0, 6.0))
                     .show(ui, |ui| {
                         balance_row(
                             ui,
-                            "可用",
+                            "可用余额",
                             format!("{:.2} USDT", usdt.available_balance),
                             palette.text_primary,
                             palette,
@@ -209,7 +201,7 @@ pub fn render_order_ticket(
                         };
                         balance_row(
                             ui,
-                            "浮盈",
+                            "未实现盈亏",
                             format!("{:+.2} USDT", usdt.unrealized_pnl),
                             pnl_c,
                             palette,
@@ -217,80 +209,85 @@ pub fn render_order_ticket(
                     });
             }
 
-            ui.add_space(8.0);
+            // Segmented leverage row
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("杠杆")
-                        .size(11.5)
-                        .color(palette.text_secondary),
-                );
-                for (lev, label) in [(5u32, "5x"), (10, "10x"), (20, "20x"), (50, "50x")] {
-                    if pill_button(ui, label, false, palette).clicked() {
-                        action = Some(TicketAction::SetLeverage(lev));
+                ui.label(RichText::new("杠杆").size(11.5).color(palette.text_secondary));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    for (lev, label) in [(50u32, "50x"), (20, "20x"), (10, "10x"), (5, "5x")] {
+                        let resp = ui.add_sized(
+                            Vec2::new(40.0, 22.0),
+                            egui::Button::new(
+                                RichText::new(label)
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(palette.text_primary),
+                            )
+                            .fill(palette.surface_bg)
+                            .stroke(Stroke::new(1.0_f32, palette.border))
+                            .rounding(Rounding::same(3.0)),
+                        );
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            action = Some(TicketAction::SetLeverage(lev));
+                        }
                     }
-                }
+                });
             });
 
+            // Underline tabs for Limit / Market
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if pill_button(ui, "限价单", ticket.order_type == OrderType::Limit, palette)
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if underline_tab(ui, "限价", ticket.order_type == OrderType::Limit, palette)
                     .clicked()
                 {
                     ticket.order_type = OrderType::Limit;
                 }
-                if pill_button(
-                    ui,
-                    "市价单",
-                    ticket.order_type == OrderType::Market,
-                    palette,
-                )
-                .clicked()
+                if underline_tab(ui, "市价", ticket.order_type == OrderType::Market, palette)
+                    .clicked()
                 {
                     ticket.order_type = OrderType::Market;
                 }
             });
-
+            let tab_line_y = ui.cursor().top() - 2.0;
+            ui.painter().line_segment(
+                [
+                    Pos2::new(rect.left(), tab_line_y),
+                    Pos2::new(rect.right(), tab_line_y),
+                ],
+                Stroke::new(1.0_f32, palette.border),
+            );
             ui.add_space(8.0);
+
             if ticket.order_type == OrderType::Limit {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("委托价格")
-                            .size(11.5)
-                            .color(palette.text_secondary),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Some(lp) = last_price {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("填现价")
-                                            .size(10.5)
-                                            .color(palette.active_text),
-                                    )
-                                    .frame(false),
-                                )
-                                .clicked()
-                            {
-                                ticket.price_text = format_price(lp);
-                            }
-                        }
-                    });
-                });
-                ui.add(
-                    egui::TextEdit::singleline(&mut ticket.price_text)
-                        .desired_width(ui.available_width())
-                        .font(egui::FontId::monospace(12.5))
-                        .hint_text("输入限价价格"),
+                let (_, fill_last) = tv_inline_number_field(
+                    ui,
+                    "ticket_price_field",
+                    "价格",
+                    &mut ticket.price_text,
+                    "输入委托价",
+                    last_price.map(|_| "现价"),
+                    palette,
                 );
+                if fill_last {
+                    if let Some(lp) = last_price {
+                        ticket.price_text = format_price(lp);
+                    }
+                }
                 ui.add_space(6.0);
             }
 
-            labeled_mono_input(
+            tv_inline_number_field(
                 ui,
-                "下单数量 (币)",
+                "ticket_qty_field",
+                "数量",
                 &mut ticket.qty_text,
-                "例如 0.01",
-                12.5,
+                "0.01",
+                None,
                 palette,
             );
 
@@ -300,36 +297,52 @@ pub fn render_order_ticket(
             } else {
                 last_price
             };
+            ui.add_space(2.0);
             if let (Some(q), Some(p)) = (parsed_qty, parsed_price) {
-                ui.label(
-                    RichText::new(format!("预计名义价值: {:.2} USDT", q * p))
-                        .size(11.0)
-                        .color(palette.text_muted),
+                balance_row(
+                    ui,
+                    "预计价值",
+                    format!("{:.2} USDT", q * p),
+                    palette.text_secondary,
+                    palette,
                 );
             }
 
-            ui.add_space(6.0);
-            labeled_mono_input(
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("止盈 / 止损（可选）")
+                    .size(11.0)
+                    .color(palette.text_muted),
+            );
+            ui.add_space(3.0);
+            tv_inline_number_field(
                 ui,
-                "止盈价 TP (可选)",
+                "ticket_tp_field",
+                "止盈 TP",
                 &mut ticket.tp_text,
-                "留空不挂止盈",
-                12.0,
+                "留空不挂",
+                None,
                 palette,
             );
-            ui.add_space(4.0);
-            labeled_mono_input(
+            ui.add_space(5.0);
+            tv_inline_number_field(
                 ui,
-                "止损价 SL (可选)",
+                "ticket_sl_field",
+                "止损 SL",
                 &mut ticket.sl_text,
-                "留空不挂止损",
-                12.0,
+                "留空不挂",
+                None,
                 palette,
             );
 
             if !hedge_mode {
-                ui.add_space(6.0);
-                ui.checkbox(&mut ticket.reduce_only, "只减仓 (Reduce Only)");
+                ui.add_space(8.0);
+                ui.checkbox(
+                    &mut ticket.reduce_only,
+                    RichText::new("只减仓 (Reduce Only)")
+                        .size(11.5)
+                        .color(palette.text_secondary),
+                );
             }
 
             ui.add_space(12.0);
@@ -337,20 +350,36 @@ pub fn render_order_ticket(
                 && (ticket.order_type == OrderType::Market || parsed_price.is_some());
             let btn_w = (ui.available_width() - 6.0) * 0.5;
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let buy_btn = ui.add_enabled(
                     can_submit,
-                    egui::Button::new(RichText::new("买入 / 做多").color(Color32::WHITE).strong())
-                        .fill(palette.bull)
-                        .rounding(Rounding::same(6.0))
-                        .min_size(Vec2::new(btn_w, 34.0)),
+                    egui::Button::new(
+                        RichText::new("买入 / 做多")
+                            .size(12.5)
+                            .color(Color32::WHITE)
+                            .strong(),
+                    )
+                    .fill(palette.bull)
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(4.0))
+                    .min_size(Vec2::new(btn_w, 36.0)),
                 );
                 let sell_btn = ui.add_enabled(
                     can_submit,
-                    egui::Button::new(RichText::new("卖出 / 做空").color(Color32::WHITE).strong())
-                        .fill(palette.bear)
-                        .rounding(Rounding::same(6.0))
-                        .min_size(Vec2::new(btn_w, 34.0)),
+                    egui::Button::new(
+                        RichText::new("卖出 / 做空")
+                            .size(12.5)
+                            .color(Color32::WHITE)
+                            .strong(),
+                    )
+                    .fill(palette.bear)
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(4.0))
+                    .min_size(Vec2::new(btn_w, 36.0)),
                 );
+                if buy_btn.hovered() || sell_btn.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
                 let chosen = if buy_btn.clicked() {
                     Some(OrderSide::Buy)
                 } else if sell_btn.clicked() {
@@ -408,7 +437,8 @@ pub fn render_positions_orders_drawer(
             );
 
             ui.horizontal(|ui| {
-                if pill_button(
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if underline_tab(
                     ui,
                     &format!("当前持仓 ({})", positions.len()),
                     *tab == DrawerTab::Positions,
@@ -418,7 +448,7 @@ pub fn render_positions_orders_drawer(
                 {
                     *tab = DrawerTab::Positions;
                 }
-                if pill_button(
+                if underline_tab(
                     ui,
                     &format!("当前挂单 ({})", open_orders.len()),
                     *tab == DrawerTab::Orders,
@@ -429,7 +459,15 @@ pub fn render_positions_orders_drawer(
                     *tab = DrawerTab::Orders;
                 }
             });
-            ui.add_space(4.0);
+            let line_y = ui.cursor().top() - 2.0;
+            ui.painter().line_segment(
+                [
+                    Pos2::new(rect.left() - 12.0, line_y),
+                    Pos2::new(rect.right() + 12.0, line_y),
+                ],
+                Stroke::new(1.0_f32, palette.border),
+            );
+            ui.add_space(6.0);
 
             egui::ScrollArea::vertical().show(ui, |ui| match *tab {
                 DrawerTab::Positions => {
@@ -564,101 +602,119 @@ pub fn render_positions_orders_drawer(
     action
 }
 
-pub fn render_api_modal(
-    ctx: &egui::Context,
+pub fn render_api_settings_content(
+    ui: &mut egui::Ui,
     modal: &mut ApiModalState,
     config: &mut AppConfig,
     trade_status: &TradeConnectionStatus,
     palette: &ThemePalette,
 ) -> (Option<ApiModalAction>, bool) {
-    if !modal.open {
-        return (None, false);
-    }
     let mut action = None;
     let mut config_dirty = false;
-    let mut open = modal.open;
 
-    egui::Window::new("Binance 合约 API 设置")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .fixed_size(Vec2::new(400.0, 280.0))
-        .show(ctx, |ui| {
+    Frame::none()
+        .fill(palette.surface_bg)
+        .stroke(Stroke::new(1.0_f32, palette.border))
+        .rounding(Rounding::same(6.0))
+        .inner_margin(Margin::same(10.0))
+        .show(ui, |ui| {
             ui.label(
                 RichText::new(if cfg!(target_os = "macos") {
-                    "安全提示：密钥仅加密保存于 macOS 钥匙串，绝不写入明文 JSON。请在币安后台仅勾选「读取 / 合约交易」，严禁开启提现权限。"
+                    "密钥仅加密保存于 macOS 钥匙串，不写入明文 JSON。币安后台请仅勾选「读取 / 合约交易」，严禁开启提现权限。"
                 } else {
-                    "安全提示：密钥仅加密保存于 Windows 凭据管理器，绝不写入明文 JSON。请在币安后台仅勾选「读取 / 合约交易」，严禁开启提现权限。"
+                    "密钥仅加密保存于 Windows 凭据管理器，不写入明文 JSON。币安后台请仅勾选「读取 / 合约交易」，严禁开启提现权限。"
                 })
                 .size(11.5)
                 .color(palette.text_secondary),
             );
-            ui.add_space(8.0);
+        });
 
-            ui.label("API Key");
-            ui.add(
-                egui::TextEdit::singleline(&mut modal.api_key_input)
-                    .desired_width(ui.available_width())
-                    .hint_text("粘贴 Binance API Key"),
-            );
-            ui.add_space(4.0);
+    ui.add_space(10.0);
+    ui.label(RichText::new("API Key").size(11.5).color(palette.text_secondary));
+    tv_input_field(
+        ui,
+        "settings_api_key",
+        &mut modal.api_key_input,
+        "粘贴 Binance API Key",
+        false,
+        true,
+        palette,
+    );
+    ui.add_space(8.0);
 
-            ui.label("API Secret");
-            ui.add(
-                egui::TextEdit::singleline(&mut modal.api_secret_input)
-                    .password(true)
-                    .desired_width(ui.available_width())
-                    .hint_text("粘贴 Binance API Secret"),
-            );
+    ui.label(RichText::new("API Secret").size(11.5).color(palette.text_secondary));
+    tv_input_field(
+        ui,
+        "settings_api_secret",
+        &mut modal.api_secret_input,
+        "粘贴 Binance API Secret",
+        true,
+        true,
+        palette,
+    );
 
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.label("单笔最大名义价值 (USDT):");
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut config.max_order_notional_usdt)
-                            .speed(100.0)
-                            .range(10.0..=10_000_000.0),
-                    )
-                    .changed()
-                {
-                    config_dirty = true;
-                }
-            });
+    ui.add_space(12.0);
+    ui.separator();
+    ui.add_space(8.0);
+    ui.label(RichText::new("风控参数").size(12.0).strong().color(palette.text_primary));
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("单笔最大名义价值 (USDT)")
+                .size(12.0)
+                .color(palette.text_secondary),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .checkbox(&mut config.confirm_orders, "下单 / 改单 / 平仓前弹窗二次确认")
+                .add(
+                    egui::DragValue::new(&mut config.max_order_notional_usdt)
+                        .speed(100.0)
+                        .range(10.0..=10_000_000.0),
+                )
                 .changed()
             {
                 config_dirty = true;
             }
-
-            if !modal.status_msg.is_empty() {
-                ui.add_space(4.0);
-                ui.label(RichText::new(&modal.status_msg).size(11.5).color(palette.bear));
-            } else if let TradeConnectionStatus::Error(err) = trade_status {
-                ui.add_space(4.0);
-                ui.label(RichText::new(err).size(11.5).color(palette.bear));
-            }
-
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if pill_button(ui, "保存并连接", true, palette).clicked() {
-                    action = Some(ApiModalAction::SaveAndConnect {
-                        api_key: modal.api_key_input.clone(),
-                        api_secret: modal.api_secret_input.clone(),
-                    });
-                }
-                if pill_button(ui, "断开连接", false, palette).clicked() {
-                    action = Some(ApiModalAction::Disconnect);
-                }
-                if pill_button(ui, "清除本地密钥", false, palette).clicked() {
-                    action = Some(ApiModalAction::ClearSaved);
-                }
-            });
         });
+    });
+    ui.add_space(4.0);
+    if ui
+        .checkbox(
+            &mut config.confirm_orders,
+            RichText::new("下单 / 改单 / 平仓前弹窗二次确认")
+                .size(12.0)
+                .color(palette.text_primary),
+        )
+        .changed()
+    {
+        config_dirty = true;
+    }
 
-    modal.open = open;
+    if !modal.status_msg.is_empty() {
+        ui.add_space(6.0);
+        ui.label(RichText::new(&modal.status_msg).size(11.5).color(palette.bear));
+    } else if let TradeConnectionStatus::Error(err) = trade_status {
+        ui.add_space(6.0);
+        ui.label(RichText::new(err).size(11.5).color(palette.bear));
+    }
+
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if accent_button(ui, "保存并连接", 96.0, 28.0, palette).clicked() {
+            action = Some(ApiModalAction::SaveAndConnect {
+                api_key: modal.api_key_input.clone(),
+                api_secret: modal.api_secret_input.clone(),
+            });
+        }
+        if ghost_button(ui, "断开连接", 84.0, 28.0, palette).clicked() {
+            action = Some(ApiModalAction::Disconnect);
+        }
+        if ghost_button(ui, "清除密钥", 84.0, 28.0, palette).clicked() {
+            action = Some(ApiModalAction::ClearSaved);
+        }
+    });
+
     (action, config_dirty)
 }
 
@@ -671,51 +727,67 @@ pub fn render_confirm_modal(
     let mut confirmed = None;
     let mut cancel = false;
 
-    egui::Window::new("确认实盘交易操作")
+    egui::Window::new(RichText::new("确认实盘交易操作").size(13.5).strong())
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .default_width(320.0)
         .show(ctx, |ui| {
             match &item {
                 PendingTradeConfirm::Place { req, ref_price } => {
-                    ui.label(format!("合约: {}", req.symbol));
-                    ui.label(format!(
-                        "方向: {} ({})",
-                        req.side.cn(),
-                        req.order_type.as_str()
-                    ));
-                    ui.label(format!("数量: {:.6}", req.qty));
-                    if let Some(p) = req.price {
-                        ui.label(format!("委托价: {}", format_price(p)));
-                    } else {
-                        ui.label(format!("参考市价: {}", format_price(*ref_price)));
-                    }
-                    ui.label(format!("预计名义价值: {:.2} USDT", req.qty * ref_price));
-                    if let Some(tp) = req.take_profit {
-                        ui.label(format!("附带止盈 TP: {}", format_price(tp)));
-                    }
-                    if let Some(sl) = req.stop_loss {
-                        ui.label(format!("附带止损 SL: {}", format_price(sl)));
-                    }
+                    egui::Grid::new("confirm_kv_grid")
+                        .num_columns(2)
+                        .spacing([24.0, 6.0])
+                        .show(ui, |ui| {
+                            let row = |ui: &mut egui::Ui, k: &str, v: String, c: Color32| {
+                                ui.label(RichText::new(k).size(12.0).color(palette.text_secondary));
+                                ui.label(RichText::new(v).monospace().size(12.0).color(c));
+                                ui.end_row();
+                            };
+                            row(ui, "合约", req.symbol.clone(), palette.text_primary);
+                            let sc = if req.side == OrderSide::Buy { palette.bull } else { palette.bear };
+                            row(ui, "方向", format!("{} ({})", req.side.cn(), req.order_type.as_str()), sc);
+                            row(ui, "数量", format!("{:.6}", req.qty), palette.text_primary);
+                            if let Some(p) = req.price {
+                                row(ui, "委托价", format_price(p), palette.text_primary);
+                            } else {
+                                row(ui, "参考市价", format_price(*ref_price), palette.text_primary);
+                            }
+                            row(ui, "预计名义价值", format!("{:.2} USDT", req.qty * ref_price), palette.text_primary);
+                            if let Some(tp) = req.take_profit {
+                                row(ui, "附带止盈 TP", format_price(tp), palette.bull);
+                            }
+                            if let Some(sl) = req.stop_loss {
+                                row(ui, "附带止损 SL", format_price(sl), palette.bear);
+                            }
+                        });
                 }
                 PendingTradeConfirm::Cancel(o) => {
-                    ui.label(format!(
-                        "确认撤销 {} {} 挂单 #{} ({:.4} @ {})？",
-                        o.symbol,
-                        o.type_cn(),
-                        o.order_id,
-                        o.orig_qty,
-                        format_price(o.display_price())
-                    ));
+                    ui.label(
+                        RichText::new(format!(
+                            "确认撤销 {} {} 挂单 #{}（{:.4} @ {}）？",
+                            o.symbol,
+                            o.type_cn(),
+                            o.order_id,
+                            o.orig_qty,
+                            format_price(o.display_price())
+                        ))
+                        .size(12.5)
+                        .color(palette.text_primary),
+                    );
                 }
                 PendingTradeConfirm::Modify { order, new_price } => {
-                    ui.label(format!(
-                        "确认将 {} {} #{} 价格修改为 {}？",
-                        order.symbol,
-                        order.type_cn(),
-                        order.order_id,
-                        format_price(*new_price)
-                    ));
+                    ui.label(
+                        RichText::new(format!(
+                            "确认将 {} {} #{} 价格修改为 {}？",
+                            order.symbol,
+                            order.type_cn(),
+                            order.order_id,
+                            format_price(*new_price)
+                        ))
+                        .size(12.5)
+                        .color(palette.text_primary),
+                    );
                 }
                 PendingTradeConfirm::Close(pos) => {
                     let side = if pos.position_amt > 0.0 {
@@ -723,28 +795,25 @@ pub fn render_confirm_modal(
                     } else {
                         "空单"
                     };
-                    ui.label(format!(
-                        "确认市价平仓 {} {} ({:.4})？当前浮盈 {:+.2} USDT",
-                        pos.symbol,
-                        side,
-                        pos.position_amt.abs(),
-                        pos.unrealized_pnl
-                    ));
+                    ui.label(
+                        RichText::new(format!(
+                            "确认市价平仓 {} {}（{:.4}）？当前浮盈 {:+.2} USDT",
+                            pos.symbol,
+                            side,
+                            pos.position_amt.abs(),
+                            pos.unrealized_pnl
+                        ))
+                        .size(12.5)
+                        .color(palette.text_primary),
+                    );
                 }
             }
-            ui.add_space(10.0);
+            ui.add_space(14.0);
             ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("确认执行").color(Color32::WHITE).strong())
-                            .fill(palette.active_text)
-                            .rounding(Rounding::same(6.0)),
-                    )
-                    .clicked()
-                {
+                if accent_button(ui, "确认执行", 96.0, 28.0, palette).clicked() {
                     confirmed = Some(item);
                 }
-                if pill_button(ui, "取消", false, palette).clicked() {
+                if ghost_button(ui, "取消", 76.0, 28.0, palette).clicked() {
                     cancel = true;
                 }
             });

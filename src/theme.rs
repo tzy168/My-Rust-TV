@@ -18,13 +18,6 @@ impl ThemeMode {
             ThemeMode::Light => ThemeMode::Dark,
         }
     }
-
-    pub fn next_label(self) -> &'static str {
-        match self {
-            ThemeMode::Dark => "白天",
-            ThemeMode::Light => "夜晚",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -48,16 +41,20 @@ pub struct ThemePalette {
     pub plot_bg: Color32,
     pub panel_bg: Color32,
     pub surface_bg: Color32,
+    pub input_bg: Color32,
     pub hover_bg: Color32,
     pub active_fill: Color32,
     pub active_text: Color32,
+    pub accent: Color32,
     pub border: Color32,
+    pub border_strong: Color32,
     pub grid: Color32,
     pub text_primary: Color32,
     pub text_secondary: Color32,
     pub text_muted: Color32,
     pub bull: Color32,
     pub bear: Color32,
+    pub warning: Color32,
     pub crosshair: Color32,
     pub crosshair_badge_bg: Color32,
     pub crosshair_badge_fg: Color32,
@@ -74,29 +71,33 @@ pub struct ThemePalette {
 impl ThemePalette {
     pub fn dark() -> Self {
         Self {
-            plot_bg: Color32::from_rgb(14, 17, 23),
+            plot_bg: Color32::from_rgb(19, 23, 34),
             panel_bg: Color32::from_rgb(19, 23, 34),
-            surface_bg: Color32::from_rgb(26, 31, 46),
-            hover_bg: Color32::from_rgb(35, 42, 59),
-            active_fill: Color32::from_rgba_unmultiplied(41, 98, 255, 48),
-            active_text: Color32::from_rgb(96, 165, 250),
-            border: Color32::from_rgb(31, 37, 51),
-            grid: Color32::from_rgb(23, 28, 40),
-            text_primary: Color32::from_rgb(230, 234, 242),
-            text_secondary: Color32::from_rgb(139, 148, 167),
-            text_muted: Color32::from_rgb(93, 102, 122),
-            bull: Color32::from_rgb(14, 203, 129),
-            bear: Color32::from_rgb(246, 70, 93),
-            crosshair: Color32::from_rgba_unmultiplied(148, 163, 184, 115),
-            crosshair_badge_bg: Color32::from_rgb(43, 51, 72),
-            crosshair_badge_fg: Color32::from_rgb(241, 245, 249),
-            hud_bg: Color32::from_rgba_unmultiplied(19, 23, 34, 208),
-            watermark: Color32::from_rgba_unmultiplied(255, 255, 255, 9),
-            position_entry_line: Color32::from_rgb(148, 163, 184),
-            position_label_bg: Color32::from_rgba_unmultiplied(14, 17, 23, 215),
-            position_label_fg: Color32::from_rgb(241, 245, 249),
-            magnet_ring: Color32::from_rgb(34, 211, 238),
-            handle_fill: Color32::WHITE,
+            surface_bg: Color32::from_rgb(30, 34, 45),
+            input_bg: Color32::from_rgb(24, 28, 39),
+            hover_bg: Color32::from_rgb(42, 46, 57),
+            active_fill: Color32::from_rgba_unmultiplied(41, 98, 255, 42),
+            active_text: Color32::from_rgb(41, 98, 255),
+            accent: Color32::from_rgb(41, 98, 255),
+            border: Color32::from_rgb(42, 46, 57),
+            border_strong: Color32::from_rgb(67, 70, 81),
+            grid: Color32::from_rgb(30, 34, 45),
+            text_primary: Color32::from_rgb(209, 212, 220),
+            text_secondary: Color32::from_rgb(134, 137, 147),
+            text_muted: Color32::from_rgb(93, 96, 107),
+            bull: Color32::from_rgb(8, 153, 129),
+            bear: Color32::from_rgb(242, 54, 69),
+            warning: Color32::from_rgb(245, 158, 11),
+            crosshair: Color32::from_rgba_unmultiplied(120, 123, 134, 140),
+            crosshair_badge_bg: Color32::from_rgb(54, 60, 78),
+            crosshair_badge_fg: Color32::from_rgb(240, 243, 250),
+            hud_bg: Color32::from_rgba_unmultiplied(19, 23, 34, 185),
+            watermark: Color32::from_rgba_unmultiplied(209, 212, 220, 11),
+            position_entry_line: Color32::from_rgb(120, 123, 134),
+            position_label_bg: Color32::from_rgba_unmultiplied(19, 23, 34, 225),
+            position_label_fg: Color32::from_rgb(209, 212, 220),
+            magnet_ring: Color32::from_rgb(41, 98, 255),
+            handle_fill: Color32::from_rgb(19, 23, 34),
             handle_stroke: Color32::from_rgb(41, 98, 255),
         }
     }
@@ -104,29 +105,33 @@ impl ThemePalette {
     pub fn light() -> Self {
         Self {
             plot_bg: Color32::WHITE,
-            panel_bg: Color32::from_rgb(248, 250, 252),
-            surface_bg: Color32::from_rgb(241, 245, 249),
-            hover_bg: Color32::from_rgb(226, 232, 240),
-            active_fill: Color32::from_rgba_unmultiplied(37, 99, 235, 32),
-            active_text: Color32::from_rgb(37, 99, 235),
-            border: Color32::from_rgb(226, 232, 240),
-            grid: Color32::from_rgb(241, 245, 249),
-            text_primary: Color32::from_rgb(15, 23, 42),
-            text_secondary: Color32::from_rgb(71, 85, 105),
-            text_muted: Color32::from_rgb(148, 163, 184),
+            panel_bg: Color32::WHITE,
+            surface_bg: Color32::from_rgb(240, 243, 250),
+            input_bg: Color32::WHITE,
+            hover_bg: Color32::from_rgb(240, 243, 250),
+            active_fill: Color32::from_rgba_unmultiplied(41, 98, 255, 28),
+            active_text: Color32::from_rgb(41, 98, 255),
+            accent: Color32::from_rgb(41, 98, 255),
+            border: Color32::from_rgb(224, 227, 235),
+            border_strong: Color32::from_rgb(178, 181, 190),
+            grid: Color32::from_rgb(240, 243, 250),
+            text_primary: Color32::from_rgb(19, 23, 34),
+            text_secondary: Color32::from_rgb(106, 109, 120),
+            text_muted: Color32::from_rgb(149, 152, 161),
             bull: Color32::from_rgb(8, 153, 129),
-            bear: Color32::from_rgb(229, 57, 53),
-            crosshair: Color32::from_rgba_unmultiplied(71, 85, 105, 115),
-            crosshair_badge_bg: Color32::from_rgb(30, 41, 59),
+            bear: Color32::from_rgb(242, 54, 69),
+            warning: Color32::from_rgb(217, 119, 6),
+            crosshair: Color32::from_rgba_unmultiplied(120, 123, 134, 130),
+            crosshair_badge_bg: Color32::from_rgb(19, 23, 34),
             crosshair_badge_fg: Color32::WHITE,
-            hud_bg: Color32::from_rgba_unmultiplied(248, 250, 252, 228),
-            watermark: Color32::from_rgba_unmultiplied(15, 23, 42, 10),
-            position_entry_line: Color32::from_rgb(71, 85, 105),
-            position_label_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 232),
-            position_label_fg: Color32::from_rgb(15, 23, 42),
-            magnet_ring: Color32::from_rgb(2, 132, 199),
+            hud_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 205),
+            watermark: Color32::from_rgba_unmultiplied(19, 23, 34, 10),
+            position_entry_line: Color32::from_rgb(106, 109, 120),
+            position_label_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 235),
+            position_label_fg: Color32::from_rgb(19, 23, 34),
+            magnet_ring: Color32::from_rgb(41, 98, 255),
             handle_fill: Color32::WHITE,
-            handle_stroke: Color32::from_rgb(37, 99, 235),
+            handle_stroke: Color32::from_rgb(41, 98, 255),
         }
     }
 
@@ -156,39 +161,62 @@ pub fn apply_egui_theme(ctx: &egui::Context, mode: ThemeMode) {
 
     visuals.panel_fill = p.panel_bg;
     visuals.window_fill = p.panel_bg;
-    visuals.window_stroke = Stroke::new(1.0_f32, p.border);
+    visuals.window_stroke = Stroke::new(1.0_f32, p.border_strong);
     visuals.window_rounding = Rounding::same(8.0);
-    visuals.extreme_bg_color = p.surface_bg;
+    visuals.menu_rounding = Rounding::same(6.0);
+    visuals.popup_shadow = egui::epaint::Shadow {
+        offset: Vec2::new(0.0, 6.0),
+        blur: 18.0,
+        spread: 0.0,
+        color: Color32::from_rgba_unmultiplied(0, 0, 0, if mode == ThemeMode::Dark { 120 } else { 36 }),
+    };
+    visuals.window_shadow = egui::epaint::Shadow {
+        offset: Vec2::new(0.0, 10.0),
+        blur: 28.0,
+        spread: 0.0,
+        color: Color32::from_rgba_unmultiplied(0, 0, 0, if mode == ThemeMode::Dark { 150 } else { 46 }),
+    };
+    visuals.extreme_bg_color = p.input_bg;
+    visuals.faint_bg_color = p.surface_bg;
     visuals.selection.bg_fill = p.active_fill;
-    visuals.selection.stroke = Stroke::new(1.0_f32, p.active_text);
+    visuals.selection.stroke = Stroke::new(1.0_f32, p.accent);
 
     visuals.widgets.noninteractive.bg_fill = p.panel_bg;
     visuals.widgets.noninteractive.weak_bg_fill = p.surface_bg;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_secondary);
-    visuals.widgets.noninteractive.rounding = Rounding::same(6.0);
+    visuals.widgets.noninteractive.rounding = Rounding::same(4.0);
 
-    visuals.widgets.inactive.bg_fill = p.surface_bg;
+    visuals.widgets.inactive.bg_fill = p.input_bg;
     visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
-    visuals.widgets.inactive.rounding = Rounding::same(6.0);
+    visuals.widgets.inactive.rounding = Rounding::same(4.0);
 
     visuals.widgets.hovered.bg_fill = p.hover_bg;
     visuals.widgets.hovered.weak_bg_fill = p.hover_bg;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.border);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.border_strong);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
-    visuals.widgets.hovered.rounding = Rounding::same(6.0);
+    visuals.widgets.hovered.rounding = Rounding::same(4.0);
 
     visuals.widgets.active.bg_fill = p.active_fill;
     visuals.widgets.active.weak_bg_fill = p.active_fill;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.active_text);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.active_text);
-    visuals.widgets.active.rounding = Rounding::same(6.0);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+    visuals.widgets.active.rounding = Rounding::same(4.0);
+
+    visuals.widgets.open.bg_fill = p.hover_bg;
+    visuals.widgets.open.weak_bg_fill = p.hover_bg;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.accent);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+    visuals.widgets.open.rounding = Rounding::same(4.0);
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = Vec2::new(6.0, 5.0);
+    style.spacing.item_spacing = Vec2::new(6.0, 6.0);
     style.spacing.button_padding = Vec2::new(8.0, 4.0);
+    style.spacing.interact_size = Vec2::new(36.0, 26.0);
+    style.spacing.window_margin = egui::Margin::same(16.0);
+    style.spacing.menu_margin = egui::Margin::same(6.0);
     style.visuals = visuals;
     ctx.set_style(style);
 }
@@ -200,7 +228,7 @@ pub fn pill_button(ui: &mut Ui, label: &str, selected: bool, p: &ThemePalette) -
         Color32::PLACEHOLDER,
     );
     let text_size = galley.size();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(text_size.x + 14.0, 26.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(text_size.x + 12.0, 26.0), Sense::click());
 
     if ui.is_rect_visible(rect) {
         let bg = if selected {
@@ -211,14 +239,7 @@ pub fn pill_button(ui: &mut Ui, label: &str, selected: bool, p: &ThemePalette) -
             Color32::TRANSPARENT
         };
         if bg != Color32::TRANSPARENT {
-            ui.painter().rect_filled(rect, Rounding::same(6.0), bg);
-        }
-        if selected {
-            ui.painter().rect_stroke(
-                rect,
-                Rounding::same(6.0),
-                Stroke::new(1.0_f32, p.active_text.linear_multiply(0.5)),
-            );
+            ui.painter().rect_filled(rect, Rounding::same(4.0), bg);
         }
         let fg = if selected {
             p.active_text
@@ -230,16 +251,209 @@ pub fn pill_button(ui: &mut Ui, label: &str, selected: bool, p: &ThemePalette) -
         ui.painter()
             .galley(rect.center() - text_size * 0.5, galley, fg);
     }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     resp
 }
 
+pub fn accent_button(ui: &mut Ui, label: &str, width: f32, height: f32, p: &ThemePalette) -> Response {
+    let resp = ui.add_sized(
+        Vec2::new(width, height),
+        egui::Button::new(egui::RichText::new(label).size(12.0).color(Color32::WHITE).strong())
+            .fill(p.accent)
+            .stroke(Stroke::NONE)
+            .rounding(Rounding::same(4.0)),
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+pub fn ghost_button(ui: &mut Ui, label: &str, width: f32, height: f32, p: &ThemePalette) -> Response {
+    let resp = ui.add_sized(
+        Vec2::new(width, height),
+        egui::Button::new(egui::RichText::new(label).size(12.0).color(p.text_primary))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::new(1.0_f32, p.border_strong))
+            .rounding(Rounding::same(4.0)),
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+pub fn top_icon_button(
+    ui: &mut Ui,
+    selected: bool,
+    tooltip: &str,
+    p: &ThemePalette,
+    draw_icon: impl FnOnce(&egui::Painter, Rect, Color32),
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let bg = if selected {
+            p.active_fill
+        } else if resp.hovered() {
+            p.hover_bg
+        } else {
+            Color32::TRANSPARENT
+        };
+        if bg != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, Rounding::same(4.0), bg);
+        }
+        let fg = if selected {
+            p.active_text
+        } else if resp.hovered() {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
+        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(15.0));
+        draw_icon(ui.painter(), icon_rect, fg);
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(tooltip)
+}
+
+pub fn underline_tab(ui: &mut Ui, label: &str, selected: bool, p: &ThemePalette) -> Response {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::proportional(12.5),
+        Color32::PLACEHOLDER,
+    );
+    let text_size = galley.size();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(text_size.x + 14.0, 28.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fg = if selected {
+            p.text_primary
+        } else if resp.hovered() {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
+        ui.painter()
+            .galley(Pos2::new(rect.center().x - text_size.x * 0.5, rect.center().y - text_size.y * 0.5 - 1.0), galley, fg);
+        if selected {
+            let y = rect.bottom() - 1.5;
+            ui.painter().line_segment(
+                [Pos2::new(rect.left() + 2.0, y), Pos2::new(rect.right() - 2.0, y)],
+                Stroke::new(2.0_f32, p.accent),
+            );
+        }
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+pub fn tv_input_field(
+    ui: &mut Ui,
+    id_salt: &str,
+    text: &mut String,
+    hint: &str,
+    password: bool,
+    monospace: bool,
+    p: &ThemePalette,
+) -> Response {
+    let id = ui.make_persistent_id(id_salt);
+    let focused = ui.ctx().memory(|m| m.has_focus(id));
+    let frame = egui::Frame::none()
+        .fill(p.input_bg)
+        .stroke(Stroke::new(1.0_f32, if focused { p.accent } else { p.border_strong }))
+        .rounding(Rounding::same(4.0))
+        .inner_margin(egui::Margin::symmetric(8.0, 5.0));
+    frame
+        .show(ui, |ui| {
+            let font = if monospace {
+                FontId::monospace(12.5)
+            } else {
+                FontId::proportional(12.5)
+            };
+            ui.add(
+                egui::TextEdit::singleline(text)
+                    .id(id)
+                    .frame(false)
+                    .password(password)
+                    .desired_width(ui.available_width())
+                    .font(font)
+                    .text_color(p.text_primary)
+                    .hint_text(hint),
+            )
+        })
+        .inner
+}
+
+pub fn tv_inline_number_field(
+    ui: &mut Ui,
+    id_salt: &str,
+    prefix: &str,
+    text: &mut String,
+    hint: &str,
+    suffix: Option<&str>,
+    p: &ThemePalette,
+) -> (Response, bool) {
+    let id = ui.make_persistent_id(id_salt);
+    let focused = ui.ctx().memory(|m| m.has_focus(id));
+    let mut suffix_clicked = false;
+    let frame = egui::Frame::none()
+        .fill(p.input_bg)
+        .stroke(Stroke::new(1.0_f32, if focused { p.accent } else { p.border_strong }))
+        .rounding(Rounding::same(4.0))
+        .inner_margin(egui::Margin::symmetric(8.0, 5.0));
+    let inner = frame
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    egui::RichText::new(prefix)
+                        .size(11.5)
+                        .color(p.text_secondary),
+                );
+                let suffix_w = suffix.map(|s| s.chars().count() as f32 * 10.5 + 8.0).unwrap_or(0.0);
+                let edit_w = (ui.available_width() - suffix_w).max(40.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(text)
+                        .id(id)
+                        .frame(false)
+                        .horizontal_align(egui::Align::RIGHT)
+                        .desired_width(edit_w)
+                        .font(FontId::monospace(12.0))
+                        .text_color(p.text_primary)
+                        .hint_text(hint),
+                );
+                if let Some(suf) = suffix {
+                    let sresp = ui.add(
+                        egui::Button::new(
+                            egui::RichText::new(suf).size(11.0).color(p.active_text),
+                        )
+                        .frame(false),
+                    );
+                    if sresp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    suffix_clicked = sresp.clicked();
+                }
+                resp
+            })
+            .inner
+        })
+        .inner;
+    (inner, suffix_clicked)
+}
+
 pub fn toolbar_divider(ui: &mut Ui, p: &ThemePalette) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(7.0, 26.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(9.0, 26.0), Sense::hover());
     if ui.is_rect_visible(rect) {
         let x = rect.center().x;
         let cy = rect.center().y;
         ui.painter().line_segment(
-            [Pos2::new(x, cy - 8.0), Pos2::new(x, cy + 8.0)],
+            [Pos2::new(x, cy - 9.0), Pos2::new(x, cy + 9.0)],
             Stroke::new(1.0_f32, p.border),
         );
     }
@@ -258,7 +472,7 @@ pub fn rail_icon_button(
     } else {
         Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(36.0, 34.0), sense);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(34.0, 32.0), sense);
     if ui.is_rect_visible(rect) {
         let bg = if !enabled {
             Color32::TRANSPARENT
@@ -270,14 +484,7 @@ pub fn rail_icon_button(
             Color32::TRANSPARENT
         };
         if bg != Color32::TRANSPARENT {
-            ui.painter().rect_filled(rect, Rounding::same(7.0), bg);
-        }
-        if selected && enabled {
-            ui.painter().rect_stroke(
-                rect,
-                Rounding::same(7.0),
-                Stroke::new(1.0_f32, p.active_text.linear_multiply(0.55)),
-            );
+            ui.painter().rect_filled(rect, Rounding::same(4.0), bg);
         }
         let fg = if !enabled {
             p.text_muted
@@ -290,6 +497,9 @@ pub fn rail_icon_button(
         };
         let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(16.0));
         draw_icon(ui.painter(), icon_rect, fg);
+    }
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp.on_hover_text(tooltip)
 }
@@ -432,4 +642,131 @@ pub fn draw_trash_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
         Pos2::new(r.right() - 3.5, r.bottom() - 1.5),
     );
     painter.rect_stroke(body, 1.0, s);
+}
+
+pub fn draw_search_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
+    let s = Stroke::new(1.5_f32, fg);
+    let c = Pos2::new(r.left() + r.width() * 0.42, r.top() + r.height() * 0.42);
+    let rad = r.width() * 0.28;
+    painter.circle_stroke(c, rad, s);
+    let dir = Vec2::new(0.707, 0.707);
+    painter.line_segment([c + dir * rad, Pos2::new(r.right() - 1.0, r.bottom() - 1.0)], s);
+}
+
+pub fn draw_settings_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
+    let c = r.center();
+    let outer = r.width() * 0.44;
+    let inner = r.width() * 0.31;
+    let s = Stroke::new(1.4_f32, fg);
+    for i in 0..8 {
+        let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+        let dir = Vec2::new(a.cos(), a.sin());
+        painter.line_segment([c + dir * inner, c + dir * outer], Stroke::new(2.0_f32, fg));
+    }
+    painter.circle_stroke(c, inner, s);
+    painter.circle_stroke(c, r.width() * 0.14, s);
+}
+
+pub fn draw_candles_icon(painter: &egui::Painter, r: Rect, fg: Color32, hollow: bool) {
+    let s = Stroke::new(1.2_f32, fg);
+    let x1 = r.left() + r.width() * 0.3;
+    let x2 = r.left() + r.width() * 0.7;
+    painter.line_segment([Pos2::new(x1, r.top() + 1.0), Pos2::new(x1, r.bottom() - 1.0)], s);
+    let b1 = Rect::from_center_size(Pos2::new(x1, r.center().y + 1.0), Vec2::new(4.2, 6.5));
+    if hollow {
+        painter.rect_stroke(b1, 0.5, s);
+    } else {
+        painter.rect_filled(b1, 0.5, fg);
+    }
+    painter.line_segment([Pos2::new(x2, r.top() + 1.5), Pos2::new(x2, r.bottom() - 2.0)], s);
+    let b2 = Rect::from_center_size(Pos2::new(x2, r.center().y - 1.5), Vec2::new(4.2, 6.0));
+    painter.rect_filled(b2, 0.5, fg);
+}
+
+pub fn draw_magnet_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
+    let s = Stroke::new(1.6_f32, fg);
+    let cx = r.center().x;
+    let half = r.width() * 0.32;
+    let arch_y = r.bottom() - 4.8;
+    let top_y = r.top() + 2.0;
+    painter.line_segment([Pos2::new(cx - half, top_y), Pos2::new(cx - half, arch_y)], s);
+    painter.line_segment([Pos2::new(cx + half, top_y), Pos2::new(cx + half, arch_y)], s);
+    let mut pts = Vec::with_capacity(9);
+    for i in 0..=8 {
+        let a = std::f32::consts::PI * (1.0 - i as f32 / 8.0);
+        pts.push(Pos2::new(cx + a.cos() * half, arch_y + a.sin() * (half * 0.85)));
+    }
+    painter.add(Shape::line(pts, s));
+    painter.line_segment(
+        [Pos2::new(cx - half - 1.0, top_y + 2.5), Pos2::new(cx - half + 1.0, top_y + 2.5)],
+        Stroke::new(1.2_f32, fg),
+    );
+    painter.line_segment(
+        [Pos2::new(cx + half - 1.0, top_y + 2.5), Pos2::new(cx + half + 1.0, top_y + 2.5)],
+        Stroke::new(1.2_f32, fg),
+    );
+}
+
+pub fn draw_sun_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
+    let c = r.center();
+    let rad = r.width() * 0.22;
+    painter.circle_stroke(c, rad, Stroke::new(1.3_f32, fg));
+    for i in 0..8 {
+        let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+        let dir = Vec2::new(a.cos(), a.sin());
+        painter.line_segment(
+            [c + dir * (rad + 2.0), c + dir * (r.width() * 0.46)],
+            Stroke::new(1.2_f32, fg),
+        );
+    }
+}
+
+pub fn draw_moon_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
+    let c = r.center();
+    let rad = r.width() * 0.38;
+    let mut pts = Vec::with_capacity(17);
+    for i in 0..=16 {
+        let a = 0.75 + (i as f32 / 16.0) * 4.55;
+        pts.push(c + Vec2::new(a.cos(), a.sin()) * rad);
+    }
+    painter.add(Shape::line(pts, Stroke::new(1.5_f32, fg)));
+    let inner_c = c + Vec2::new(rad * 0.42, -rad * 0.28);
+    let mut inner_pts = Vec::with_capacity(13);
+    for i in 0..=12 {
+        let a = 1.65 + (i as f32 / 12.0) * 2.95;
+        inner_pts.push(inner_c + Vec2::new(a.cos(), a.sin()) * (rad * 0.72));
+    }
+    painter.add(Shape::line(inner_pts, Stroke::new(1.3_f32, fg)));
+}
+
+pub fn draw_reset_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
+    let c = r.center();
+    let rad = r.width() * 0.36;
+    let s = Stroke::new(1.4_f32, fg);
+    let mut pts = Vec::with_capacity(14);
+    for i in 0..=13 {
+        let a = -0.35 + (i as f32 / 13.0) * 5.05;
+        pts.push(c + Vec2::new(a.cos(), a.sin()) * rad);
+    }
+    painter.add(Shape::line(pts, s));
+    let tip = c + Vec2::new((-0.35f32).cos(), (-0.35f32).sin()) * rad;
+    painter.line_segment([tip, tip + Vec2::new(-3.8, -0.8)], s);
+    painter.line_segment([tip, tip + Vec2::new(0.2, -4.0)], s);
+}
+
+pub fn draw_chevron_down(painter: &egui::Painter, r: Rect, fg: Color32) {
+    let s = Stroke::new(1.3_f32, fg);
+    let cy = r.center().y + 0.5;
+    let l = Pos2::new(r.center().x - 3.5, cy - 2.0);
+    let m = Pos2::new(r.center().x, cy + 1.8);
+    let ri = Pos2::new(r.center().x + 3.5, cy - 2.0);
+    painter.line_segment([l, m], s);
+    painter.line_segment([m, ri], s);
+}
+
+pub fn draw_close_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
+    let s = Stroke::new(1.5_f32, fg);
+    let d = r.shrink(3.0);
+    painter.line_segment([d.left_top(), d.right_bottom()], s);
+    painter.line_segment([d.right_top(), d.left_bottom()], s);
 }

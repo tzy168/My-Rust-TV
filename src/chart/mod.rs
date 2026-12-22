@@ -18,7 +18,7 @@ use render::{
     draw_time_badge, draw_time_grid_and_axis, order_cancel_btn_rect, position_close_btn_rect,
 };
 
-const PRICE_AXIS_W: f32 = 76.0;
+const PRICE_AXIS_W: f32 = 78.0;
 const TIME_AXIS_H: f32 = 26.0;
 
 #[derive(Debug, Clone)]
@@ -111,13 +111,47 @@ pub fn render_chart(
         Pos2::new(total_rect.left(), plot_rect.bottom()),
         Pos2::new(plot_rect.right(), total_rect.bottom()),
     );
+    let corner_rect = Rect::from_min_max(
+        Pos2::new(plot_rect.right(), plot_rect.bottom()),
+        total_rect.max,
+    );
 
     let plot_resp = ui.allocate_rect(plot_rect, Sense::click_and_drag());
     let price_resp = ui.allocate_rect(price_axis_rect, Sense::click_and_drag());
     let time_resp = ui.allocate_rect(time_axis_rect, Sense::click_and_drag());
 
+    // TradingView-style A (Auto) / L (Log) corner toggles
+    let auto_rect = Rect::from_min_max(
+        Pos2::new(corner_rect.left() + 6.0, corner_rect.top() + 4.0),
+        Pos2::new(corner_rect.center().x - 2.0, corner_rect.bottom() - 4.0),
+    );
+    let log_rect = Rect::from_min_max(
+        Pos2::new(corner_rect.center().x + 2.0, corner_rect.top() + 4.0),
+        Pos2::new(corner_rect.right() - 6.0, corner_rect.bottom() - 4.0),
+    );
+    let auto_btn_resp = ui
+        .allocate_rect(auto_rect, Sense::click())
+        .on_hover_text("自动缩放价格轴 (Auto)");
+    let log_btn_resp = ui
+        .allocate_rect(log_rect, Sense::click())
+        .on_hover_text("对数坐标 (Log / L)");
+
     let mut transform = ChartTransform::new(plot_rect, *viewport);
     let interval_ms = tf.interval_ms();
+
+    if auto_btn_resp.clicked() {
+        transform.viewport.auto_fit_y = !transform.viewport.auto_fit_y;
+        if transform.viewport.auto_fit_y {
+            transform.fit_y_to_candles(candles);
+        }
+    }
+    if log_btn_resp.clicked() {
+        transform.set_log_scale(!transform.viewport.log_scale);
+        if transform.viewport.auto_fit_y {
+            transform.fit_y_to_candles(candles);
+        }
+        out.config_dirty = true;
+    }
 
     handle_shortcuts(
         ui.ctx(),
@@ -131,7 +165,16 @@ pub fn render_chart(
         &mut out,
     );
 
-    // Axis zoom & reset interactions
+    // Axis hover cursors
+    if price_resp.hovered() || price_resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    } else if time_resp.hovered() || time_resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    } else if auto_btn_resp.hovered() || log_btn_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    // Axis drag & double-click zoom / reset interactions
     if price_resp.double_clicked() {
         transform.viewport.auto_fit_y = true;
         transform.fit_y_to_candles(candles);
@@ -142,7 +185,9 @@ pub fn render_chart(
             transform.zoom_y(price_axis_rect.center().y, factor);
         }
     }
-    if time_resp.dragged() {
+    if time_resp.double_clicked() {
+        transform.reset_view(candles, interval_ms);
+    } else if time_resp.dragged() {
         let dx = time_resp.drag_delta().x;
         if dx.abs() > 0.0 {
             let factor = (1.0 - dx as f64 * 0.005).clamp(0.5, 2.0);
@@ -153,9 +198,10 @@ pub fn render_chart(
         }
     }
 
-    // Scroll wheel & trackpad pinch zoom on plot
-    let (scroll_y, zoom_delta, ctrl_held, shift_held, pointer_pos) = ui.ctx().input(|i| {
+    // Scroll wheel & trackpad pinch zoom on plot, price axis (vertical), and time axis (horizontal)
+    let (scroll_x, scroll_y, zoom_delta, ctrl_held, shift_held, pointer_pos) = ui.ctx().input(|i| {
         (
+            i.smooth_scroll_delta.x,
             i.smooth_scroll_delta.y,
             i.zoom_delta(),
             i.modifiers.ctrl || i.modifiers.command,
@@ -163,15 +209,44 @@ pub fn render_chart(
             i.pointer.hover_pos(),
         )
     });
-    if plot_resp.hovered() {
-        let zoom_factor = if (zoom_delta - 1.0).abs() > 1e-4 {
+    let compute_zoom_factor = |primary_scroll: f32| -> Option<f64> {
+        if (zoom_delta - 1.0).abs() > 1e-4 {
             Some((1.0 / zoom_delta as f64).clamp(0.5, 2.0))
-        } else if scroll_y.abs() > 0.0 {
-            Some((-scroll_y as f64 * 0.0025).exp().clamp(0.75, 1.33))
+        } else if primary_scroll.abs() > 0.0 {
+            Some((-primary_scroll as f64 * 0.0025).exp().clamp(0.75, 1.33))
         } else {
             None
+        }
+    };
+    if price_resp.hovered() {
+        let scroll = if scroll_y.abs() >= scroll_x.abs() {
+            scroll_y
+        } else {
+            scroll_x
         };
-        if let Some(factor) = zoom_factor {
+        if let Some(factor) = compute_zoom_factor(scroll) {
+            let anchor_y = pointer_pos
+                .map(|p| p.y.clamp(plot_rect.top(), plot_rect.bottom()))
+                .unwrap_or_else(|| price_axis_rect.center().y);
+            transform.zoom_y(anchor_y, factor);
+        }
+    } else if time_resp.hovered() {
+        let scroll = if scroll_y.abs() >= scroll_x.abs() {
+            scroll_y
+        } else {
+            scroll_x
+        };
+        if let Some(factor) = compute_zoom_factor(scroll) {
+            let anchor_x = pointer_pos
+                .map(|p| p.x.clamp(plot_rect.left(), plot_rect.right()))
+                .unwrap_or_else(|| plot_rect.center().x);
+            transform.zoom_x(anchor_x, factor, interval_ms);
+            if transform.viewport.auto_fit_y {
+                transform.fit_y_to_candles(candles);
+            }
+        }
+    } else if plot_resp.hovered() {
+        if let Some(factor) = compute_zoom_factor(scroll_y) {
             let anchor_x = pointer_pos
                 .map(|p| p.x)
                 .unwrap_or_else(|| plot_rect.center().x);
@@ -232,14 +307,7 @@ pub fn render_chart(
     painter.rect_filled(plot_rect, 0.0, palette.plot_bg);
     painter.rect_filled(price_axis_rect, 0.0, palette.panel_bg);
     painter.rect_filled(time_axis_rect, 0.0, palette.panel_bg);
-    painter.rect_filled(
-        Rect::from_min_max(
-            Pos2::new(plot_rect.right(), plot_rect.bottom()),
-            total_rect.max,
-        ),
-        0.0,
-        palette.panel_bg,
-    );
+    painter.rect_filled(corner_rect, 0.0, palette.panel_bg);
 
     let plot_painter = painter.with_clip_rect(plot_rect);
 
@@ -271,7 +339,7 @@ pub fn render_chart(
     if candles.is_empty() {
         let msg = match status {
             ConnectionStatus::Connecting => format!("正在加载 {symbol} 永续合约行情..."),
-            ConnectionStatus::Error(_) => "连接失败，请点击右上角「代理」配置后重连".to_string(),
+            ConnectionStatus::Error(_) => "连接失败，请点击右上角「设置 → 网络与代理」配置后重连".to_string(),
             _ => format!("暂无 {symbol} K 线数据"),
         };
         plot_painter.text(
@@ -328,19 +396,21 @@ pub fn render_chart(
         }
     }
 
-    // Drawings & rubber-band preview
-    for d in &drawings.items {
-        if d.is_visible_on(symbol, tf) {
-            draw_single_drawing(
-                &plot_painter,
-                painter,
-                plot_rect,
-                price_axis_rect,
-                d,
-                &transform,
-                state.selected_id == Some(d.id),
-                palette,
-            );
+    // Drawings & rubber-band preview (skip while candles are not loaded so viewport is uninitialized)
+    if !candles.is_empty() {
+        for d in &drawings.items {
+            if d.is_visible_on(symbol, tf) {
+                draw_single_drawing(
+                    &plot_painter,
+                    painter,
+                    plot_rect,
+                    price_axis_rect,
+                    d,
+                    &transform,
+                    state.selected_id == Some(d.id),
+                    palette,
+                );
+            }
         }
     }
 
@@ -464,8 +534,46 @@ pub fn render_chart(
         border_stroke,
     );
 
+    // Draw corner A / L buttons (TradingView classic style)
+    for (rect, label, active, hovered) in [
+        (auto_rect, "A", transform.viewport.auto_fit_y, auto_btn_resp.hovered()),
+        (log_rect, "L", transform.viewport.log_scale, log_btn_resp.hovered()),
+    ] {
+        let bg = if active {
+            palette.active_fill
+        } else if hovered {
+            palette.hover_bg
+        } else {
+            Color32::TRANSPARENT
+        };
+        if bg != Color32::TRANSPARENT {
+            painter.rect_filled(rect, egui::Rounding::same(3.0), bg);
+        }
+        let fg = if active {
+            palette.active_text
+        } else if hovered {
+            palette.text_primary
+        } else {
+            palette.text_secondary
+        };
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(10.5),
+            fg,
+        );
+    }
+
     if let Some(edit_id) = state.edit_popup_id {
-        if render_drawing_popup(ui.ctx(), edit_id, state.edit_popup_pos, drawings, &mut out) {
+        if render_drawing_popup(
+            ui.ctx(),
+            edit_id,
+            state.edit_popup_pos,
+            drawings,
+            palette,
+            &mut out,
+        ) {
             state.edit_popup_id = None;
             if drawings.get(edit_id).is_none() {
                 state.selected_id = None;

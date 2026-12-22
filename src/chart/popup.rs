@@ -1,8 +1,9 @@
 use crate::chart::ChartRenderOutput;
 use crate::drawing::{calc_position_metrics, DrawingKind, DrawingStore};
 use crate::model::Timeframe;
+use crate::theme::{accent_button, ghost_button, tv_input_field, ThemePalette};
 use chrono::Local;
-use egui::{Color32, Pos2, Sense, Vec2};
+use egui::{Color32, Pos2, RichText, Rounding, Sense, Stroke, Vec2};
 
 use super::ChartTradeAction;
 
@@ -11,6 +12,7 @@ pub fn render_drawing_popup(
     edit_id: u64,
     pos: Pos2,
     drawings: &mut DrawingStore,
+    palette: &ThemePalette,
     out: &mut ChartRenderOutput,
 ) -> bool {
     let mut close = false;
@@ -19,26 +21,40 @@ pub fn render_drawing_popup(
         return true;
     };
 
-    egui::Window::new("画线属性")
+    egui::Window::new(RichText::new("画线属性").size(13.0).strong())
         .id(egui::Id::new("drawing_props_window"))
         .fixed_pos(pos)
+        .default_width(250.0)
         .collapsible(false)
         .resizable(false)
         .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
             ui.horizontal(|ui| {
-                ui.label("颜色:");
+                ui.label(RichText::new("颜色").size(12.0).color(palette.text_secondary));
+                ui.add_space(6.0);
                 const PRESETS: [[u8; 4]; 6] = [
                     [41, 98, 255, 255],
                     [255, 193, 7, 255],
-                    [38, 166, 154, 255],
-                    [239, 83, 80, 255],
+                    [8, 153, 129, 255],
+                    [242, 54, 69, 255],
                     [186, 104, 200, 255],
-                    [224, 224, 224, 255],
+                    [209, 212, 220, 255],
                 ];
                 for c in PRESETS {
                     let c32 = Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
-                    ui.painter().rect_filled(rect, 3.0, c32);
+                    let selected = drawing.style.color == c;
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                    ui.painter().rect_filled(rect.shrink(2.0), Rounding::same(3.0), c32);
+                    if selected {
+                        ui.painter().rect_stroke(
+                            rect,
+                            Rounding::same(4.0),
+                            Stroke::new(1.5_f32, palette.text_primary),
+                        );
+                    }
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
                     if resp.clicked() {
                         drawing.style.color = c;
                         out.drawings_dirty = true;
@@ -52,12 +68,14 @@ pub fn render_drawing_popup(
             {
                 out.drawings_dirty = true;
             }
-            if ui.checkbox(&mut drawing.style.dashed, "虚线").changed() {
-                out.drawings_dirty = true;
-            }
-            if ui.checkbox(&mut drawing.locked, "锁定位置").changed() {
-                out.drawings_dirty = true;
-            }
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut drawing.style.dashed, "虚线").changed() {
+                    out.drawings_dirty = true;
+                }
+                if ui.checkbox(&mut drawing.locked, "锁定位置").changed() {
+                    out.drawings_dirty = true;
+                }
+            });
 
             match &mut drawing.kind {
                 DrawingKind::HorizontalLine { start_ts_ms, .. } => {
@@ -86,7 +104,11 @@ pub fn render_drawing_popup(
                     ..
                 } => {
                     ui.horizontal(|ui| {
-                        ui.label("单笔风险 (USDT):");
+                        ui.label(
+                            RichText::new("单笔风险 (U)")
+                                .size(12.0)
+                                .color(palette.text_secondary),
+                        );
                         if ui
                             .add(
                                 egui::DragValue::new(risk_usdt)
@@ -98,7 +120,9 @@ pub fn render_drawing_popup(
                             out.drawings_dirty = true;
                         }
                     });
-                    if ui.button("按此仓位盒下单").clicked() {
+                    if accent_button(ui, "按此仓位盒下单", ui.available_width(), 28.0, palette)
+                        .clicked()
+                    {
                         let m = calc_position_metrics(
                             *is_long,
                             entry.price,
@@ -117,38 +141,65 @@ pub fn render_drawing_popup(
                 }
             }
 
-            ui.horizontal(|ui| {
-                ui.label("备注:");
-                if ui.text_edit_singleline(&mut drawing.note).changed() {
-                    out.drawings_dirty = true;
-                }
-            });
+            ui.label(RichText::new("备注").size(11.5).color(palette.text_secondary));
+            if tv_input_field(
+                ui,
+                "drawing_note_input",
+                &mut drawing.note,
+                "输入画线备注…",
+                false,
+                false,
+                palette,
+            )
+            .changed()
+            {
+                out.drawings_dirty = true;
+            }
 
-            ui.collapsing("可见周期", |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for tf in Timeframe::ALL {
-                        let mut vis = (drawing.visible_tfs & tf.bit()) != 0;
-                        if ui.checkbox(&mut vis, tf.as_str()).changed() {
-                            if vis {
-                                drawing.visible_tfs |= tf.bit();
-                            } else {
-                                drawing.visible_tfs &= !tf.bit();
+            ui.collapsing(
+                RichText::new("可见周期")
+                    .size(12.0)
+                    .color(palette.text_secondary),
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for tf in Timeframe::ALL {
+                            let mut vis = (drawing.visible_tfs & tf.bit()) != 0;
+                            if ui.checkbox(&mut vis, tf.as_str()).changed() {
+                                if vis {
+                                    drawing.visible_tfs |= tf.bit();
+                                } else {
+                                    drawing.visible_tfs &= !tf.bit();
+                                }
+                                out.drawings_dirty = true;
                             }
-                            out.drawings_dirty = true;
                         }
-                    }
-                });
-            });
+                    });
+                },
+            );
 
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button("删除").clicked() {
+                let del_resp = ui.add_sized(
+                    Vec2::new(64.0, 26.0),
+                    egui::Button::new(RichText::new("删除").size(12.0).color(palette.bear))
+                        .fill(Color32::from_rgba_unmultiplied(
+                            palette.bear.r(),
+                            palette.bear.g(),
+                            palette.bear.b(),
+                            24,
+                        ))
+                        .stroke(Stroke::new(1.0_f32, palette.bear.linear_multiply(0.5)))
+                        .rounding(Rounding::same(4.0)),
+                );
+                if del_resp.clicked() {
                     delete_now = true;
                     close = true;
                 }
-                if ui.button("关闭").clicked() {
-                    close = true;
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ghost_button(ui, "关闭", 64.0, 26.0, palette).clicked() {
+                        close = true;
+                    }
+                });
             });
         });
 

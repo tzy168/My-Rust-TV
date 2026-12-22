@@ -274,6 +274,19 @@ mod tests {
     }
 
     #[test]
+    fn test_zoom_y_keeps_anchor_stationary() {
+        for log in [false, true] {
+            let mut tf = sample_transform(log);
+            let anchor_y = 180.0;
+            let before_p = tf.y_to_price(anchor_y);
+            tf.zoom_y(anchor_y, 0.7);
+            let after_p = tf.y_to_price(anchor_y);
+            assert!((before_p - after_p).abs() < 1e-2);
+            assert!(!tf.viewport.auto_fit_y);
+        }
+    }
+
+    #[test]
     fn test_cross_timeframe_anchor_consistency() {
         let anchor_ts = 1_700_001_800_000i64;
         let anchor_price = 35_000.0;
