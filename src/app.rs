@@ -351,7 +351,11 @@ impl eframe::App for MyRustTvApp {
                         self.save_config();
                     }
                     if pill_button(ui, "磁吸", self.config.magnet_enabled, &palette)
-                        .on_hover_text("OHLC 磁吸 (M，按住 Ctrl 临时反转)")
+                        .on_hover_text(if cfg!(target_os = "macos") {
+                            "OHLC 磁吸 (M，按住 Cmd 临时反转)"
+                        } else {
+                            "OHLC 磁吸 (M，按住 Ctrl 临时反转)"
+                        })
                         .clicked()
                     {
                         self.config.magnet_enabled = !self.config.magnet_enabled;
@@ -552,7 +556,11 @@ impl eframe::App for MyRustTvApp {
                         ui,
                         false,
                         self.drawings.can_undo(),
-                        "撤销 (Ctrl+Z)",
+                        if cfg!(target_os = "macos") {
+                            "撤销 (Cmd+Z)"
+                        } else {
+                            "撤销 (Ctrl+Z)"
+                        },
                         &palette,
                         draw_undo_icon,
                     )
@@ -565,7 +573,11 @@ impl eframe::App for MyRustTvApp {
                         ui,
                         false,
                         self.drawings.can_redo(),
-                        "重做 (Ctrl+Y)",
+                        if cfg!(target_os = "macos") {
+                            "重做 (Cmd+Shift+Z)"
+                        } else {
+                            "重做 (Ctrl+Y)"
+                        },
                         &palette,
                         draw_redo_icon,
                     )
@@ -791,7 +803,14 @@ impl eframe::App for MyRustTvApp {
                             self.config.proxy_url.clone(),
                             ctx.clone(),
                         );
-                        self.set_toast(true, "密钥已存入 Windows 凭据管理器，正在同步账户...".into());
+                        self.set_toast(
+                            true,
+                            if cfg!(target_os = "macos") {
+                                "密钥已存入 macOS 钥匙串，正在同步账户...".into()
+                            } else {
+                                "密钥已存入 Windows 凭据管理器，正在同步账户...".into()
+                            },
+                        );
                     }
                     Err(e) => self.api_modal.status_msg = e,
                 },

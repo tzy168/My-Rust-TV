@@ -155,9 +155,24 @@ impl Default for AppConfig {
 }
 
 pub fn app_data_dir() -> PathBuf {
+    #[cfg(windows)]
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
+
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Library").join("Application Support"))
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share"))
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+
     let dir = base.join("My-Rust-TV");
     let _ = std::fs::create_dir_all(&dir);
     dir
@@ -290,5 +305,11 @@ mod tests {
         let loaded: AppConfig = serde_json::from_str(&serialized).expect("roundtrip");
         assert_eq!(loaded.theme, ThemeMode::Light);
         assert_eq!(loaded.candle_style, CandleStyle::Hollow);
+    }
+
+    #[test]
+    fn test_app_data_dir_ends_with_app_name() {
+        let dir = app_data_dir();
+        assert!(dir.ends_with("My-Rust-TV"));
     }
 }

@@ -212,23 +212,32 @@ pub fn render_chart(
         }
     }
 
-    // 3. Scroll wheel zoom on plot
-    let (scroll_y, ctrl_held, shift_held, pointer_pos) = ui.ctx().input(|i| {
+    // 3. Scroll wheel & trackpad pinch zoom on plot
+    let (scroll_y, zoom_delta, ctrl_held, shift_held, pointer_pos) = ui.ctx().input(|i| {
         (
             i.smooth_scroll_delta.y,
+            i.zoom_delta(),
             i.modifiers.ctrl || i.modifiers.command,
             i.modifiers.shift,
             i.pointer.hover_pos(),
         )
     });
-    if plot_resp.hovered() && scroll_y.abs() > 0.0 {
-        let anchor_x = pointer_pos
-            .map(|p| p.x)
-            .unwrap_or_else(|| plot_rect.center().x);
-        let factor = if scroll_y > 0.0 { 0.88 } else { 1.136 };
-        transform.zoom_x(anchor_x, factor, interval_ms);
-        if transform.viewport.auto_fit_y {
-            transform.fit_y_to_candles(candles);
+    if plot_resp.hovered() {
+        let zoom_factor = if (zoom_delta - 1.0).abs() > 1e-4 {
+            Some((1.0 / zoom_delta as f64).clamp(0.5, 2.0))
+        } else if scroll_y.abs() > 0.0 {
+            Some((-scroll_y as f64 * 0.0025).exp().clamp(0.75, 1.33))
+        } else {
+            None
+        };
+        if let Some(factor) = zoom_factor {
+            let anchor_x = pointer_pos
+                .map(|p| p.x)
+                .unwrap_or_else(|| plot_rect.center().x);
+            transform.zoom_x(anchor_x, factor, interval_ms);
+            if transform.viewport.auto_fit_y {
+                transform.fit_y_to_candles(candles);
+            }
         }
     }
 

@@ -20,4 +20,10 @@ hmac = "0.12"
 sha2 = "0.10"
 hex = "0.4"
 rust_decimal = { version = "1", features = ["serde-str"] }
+keyring = "3"
+
+[target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }

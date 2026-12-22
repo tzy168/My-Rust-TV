@@ -525,9 +525,13 @@ pub fn render_api_modal(
         .fixed_size(Vec2::new(400.0, 280.0))
         .show(ctx, |ui| {
             ui.label(
-                RichText::new("安全提示：密钥仅加密保存于 Windows 凭据管理器，绝不写入明文 JSON。请在币安后台仅勾选「读取 / 合约交易」，严禁开启提现权限。")
-                    .size(11.5)
-                    .color(palette.text_secondary),
+                RichText::new(if cfg!(target_os = "macos") {
+                    "安全提示：密钥仅加密保存于 macOS 钥匙串，绝不写入明文 JSON。请在币安后台仅勾选「读取 / 合约交易」，严禁开启提现权限。"
+                } else {
+                    "安全提示：密钥仅加密保存于 Windows 凭据管理器，绝不写入明文 JSON。请在币安后台仅勾选「读取 / 合约交易」，严禁开启提现权限。"
+                })
+                .size(11.5)
+                .color(palette.text_secondary),
             );
             ui.add_space(8.0);
 
