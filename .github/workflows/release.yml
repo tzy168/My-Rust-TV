@@ -14,31 +14,17 @@ env:
 jobs:
   build:
     name: Build (${{ matrix.name }})
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: windows-x64
-            os: windows-latest
             target: x86_64-pc-windows-msvc
             asset_name: My-Rust-TV-windows-x64.zip
-            run_tests: true
           - name: windows-x86
-            os: windows-latest
             target: i686-pc-windows-msvc
             asset_name: My-Rust-TV-windows-x86.zip
-            run_tests: true
-          - name: macos-arm64
-            os: macos-latest
-            target: aarch64-apple-darwin
-            asset_name: My-Rust-TV-macos-arm64.dmg
-            run_tests: true
-          - name: macos-x64
-            os: macos-latest
-            target: x86_64-apple-darwin
-            asset_name: My-Rust-TV-macos-x64.dmg
-            run_tests: false
 
     steps:
       - name: Checkout
@@ -72,75 +58,19 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --all-targets -- -D warnings
 
-      - name: Run tests (native targets)
-        if: matrix.run_tests
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "11.0"
+      - name: Run tests
         run: cargo test --target ${{ matrix.target }}
 
-      - name: Compile tests (cross target)
-        if: "!matrix.run_tests"
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "11.0"
-        run: cargo test --no-run --target ${{ matrix.target }}
-
       - name: Build release binary
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: Package Windows ZIP
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/my-rust-tv.exe" "stage/my-rust-tv.exe"
           Copy-Item "README.md" "stage/README.md"
           Compress-Archive -Path "stage/*" -DestinationPath "dist/${{ matrix.asset_name }}" -Force
-
-      - name: Package macOS DMG
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p dist dmg_stage/My-Rust-TV.app/Contents/MacOS
-          cp "target/${{ matrix.target }}/release/my-rust-tv" "dmg_stage/My-Rust-TV.app/Contents/MacOS/my-rust-tv"
-          chmod +x "dmg_stage/My-Rust-TV.app/Contents/MacOS/my-rust-tv"
-
-          APP_VERSION="${GITHUB_REF_NAME#v}"
-          if [[ ! "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            APP_VERSION="0.1.0"
-          fi
-
-          cat > dmg_stage/My-Rust-TV.app/Contents/Info.plist <<EOF
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleName</key>
-            <string>My-Rust-TV</string>
-            <key>CFBundleDisplayName</key>
-            <string>My-Rust-TV</string>
-            <key>CFBundleIdentifier</key>
-            <string>com.myrusttv.app</string>
-            <key>CFBundleVersion</key>
-            <string>${APP_VERSION}</string>
-            <key>CFBundleShortVersionString</key>
-            <string>${APP_VERSION}</string>
-            <key>CFBundleExecutable</key>
-            <string>my-rust-tv</string>
-            <key>CFBundlePackageType</key>
-            <string>APPL</string>
-            <key>LSMinimumSystemVersion</key>
-            <string>11.0</string>
-            <key>NSHighResolutionCapable</key>
-            <true/>
-          </dict>
-          </plist>
-          EOF
-
-          ln -s /Applications dmg_stage/Applications
-          hdiutil create -volname "My-Rust-TV" -srcfolder dmg_stage -ov -format UDZO "dist/${{ matrix.asset_name }}"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7

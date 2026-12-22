@@ -10,12 +10,8 @@ env:
 
 jobs:
   check:
-    name: Fmt, Clippy & Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, macos-latest]
+    name: Fmt, Clippy & Test (windows-latest)
+    runs-on: windows-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v5
