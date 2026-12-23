@@ -28,7 +28,7 @@ jobs:
           key: android-arm64
 
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
+        run: cargo install cargo-ndk --locked
 
       - name: Setup JDK 17
         uses: actions/setup-java@v4
