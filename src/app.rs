@@ -9,8 +9,8 @@ use crate::theme::{
     accent_button, apply_egui_theme, draw_candles_icon, draw_chevron_down, draw_close_icon,
     draw_magnet_icon, draw_moon_icon, draw_redo_icon, draw_reset_icon, draw_search_icon,
     draw_settings_icon, draw_sun_icon, draw_tool_icon, draw_trash_icon, draw_undo_icon,
-    ghost_button, pill_button, rail_icon_button, toolbar_divider, top_icon_button,
-    tv_input_field, CandleStyle, ThemeMode, ThemePalette,
+    ghost_button, pill_button, rail_icon_button, toolbar_divider, top_icon_button, tv_input_field,
+    CandleStyle, ThemeMode, ThemePalette,
 };
 use crate::trade_panel::{
     render_api_settings_content, render_confirm_modal, render_order_ticket,
@@ -352,18 +352,22 @@ impl MyRustTvApp {
                     ui.spacing_mut().item_spacing.x = 3.0;
 
                     // TradingView-style Symbol Search trigger button
+                    let compact_bar = ctx.screen_rect().width() < 780.0;
                     let sym_label = self.config.symbol.as_str();
                     let sym_g = ui.painter().layout_no_wrap(
                         sym_label.to_string(),
                         egui::FontId::proportional(13.0),
                         palette.text_primary,
                     );
-                    let tag_g = ui.painter().layout_no_wrap(
-                        "永续".to_string(),
-                        egui::FontId::proportional(10.5),
-                        palette.text_muted,
-                    );
-                    let btn_w = 16.0 + 6.0 + sym_g.size().x + 6.0 + tag_g.size().x + 14.0;
+                    let tag_g = (!compact_bar).then(|| {
+                        ui.painter().layout_no_wrap(
+                            "永续".to_string(),
+                            egui::FontId::proportional(10.5),
+                            palette.text_muted,
+                        )
+                    });
+                    let tag_extra = tag_g.as_ref().map_or(0.0, |g| 6.0 + g.size().x);
+                    let btn_w = 16.0 + 6.0 + sym_g.size().x + tag_extra + 14.0;
                     let (srect, sresp) =
                         ui.allocate_exact_size(Vec2::new(btn_w, 28.0), Sense::click());
                     if ui.is_rect_visible(srect) {
@@ -383,11 +387,13 @@ impl MyRustTvApp {
                             sym_g,
                             palette.text_primary,
                         );
-                        ui.painter().galley(
-                            Pos2::new(tx + tw + 6.0, srect.center().y - tag_g.size().y * 0.5),
-                            tag_g,
-                            palette.text_muted,
-                        );
+                        if let Some(tag_g) = tag_g {
+                            ui.painter().galley(
+                                Pos2::new(tx + tw + 6.0, srect.center().y - tag_g.size().y * 0.5),
+                                tag_g,
+                                palette.text_muted,
+                            );
+                        }
                     }
                     if sresp.hovered() {
                         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -431,8 +437,11 @@ impl MyRustTvApp {
                     );
                     if ui.is_rect_visible(mrect) {
                         if extra_active {
-                            ui.painter()
-                                .rect_filled(mrect, Rounding::same(4.0), palette.active_fill);
+                            ui.painter().rect_filled(
+                                mrect,
+                                Rounding::same(4.0),
+                                palette.active_fill,
+                            );
                         } else if mresp.hovered() {
                             ui.painter()
                                 .rect_filled(mrect, Rounding::same(4.0), palette.hover_bg);
@@ -556,10 +565,7 @@ impl MyRustTvApp {
                                 .checkbox(&mut self.config.fvg.show_ifvg, "显示 IFVG (反转缺口)")
                                 .changed();
                             changed |= ui
-                                .checkbox(
-                                    &mut self.config.fvg.show_filled,
-                                    "保留已回补缺口 (淡化)",
-                                )
+                                .checkbox(&mut self.config.fvg.show_filled, "保留已回补缺口 (淡化)")
                                 .changed();
                             ui.separator();
                             ui.label(
@@ -603,15 +609,13 @@ impl MyRustTvApp {
                                 "交易".to_string()
                             };
                         let trade_resp = ui.add(
-                            egui::Button::new(
-                                RichText::new(trade_label)
-                                    .size(12.0)
-                                    .color(if self.show_trade_panels {
-                                        Color32::WHITE
-                                    } else {
-                                        palette.text_primary
-                                    }),
-                            )
+                            egui::Button::new(RichText::new(trade_label).size(12.0).color(
+                                if self.show_trade_panels {
+                                    Color32::WHITE
+                                } else {
+                                    palette.text_primary
+                                },
+                            ))
                             .fill(if self.show_trade_panels {
                                 palette.accent
                             } else {
@@ -695,11 +699,9 @@ impl MyRustTvApp {
                                 palette.bear,
                                 format!("{err}\n（点击重连或前往「设置 → 网络与代理」）"),
                             ),
-                            ConnectionStatus::Disconnected => (
-                                "离线",
-                                palette.text_muted,
-                                "未连接（点击重连）".to_string(),
-                            ),
+                            ConnectionStatus::Disconnected => {
+                                ("离线", palette.text_muted, "未连接（点击重连）".to_string())
+                            }
                         };
                         let st_g = ui.painter().layout_no_wrap(
                             status_txt.to_string(),
@@ -771,7 +773,10 @@ impl MyRustTvApp {
                                     palette.bull,
                                 );
                             }
-                            if aresp.on_hover_text("实盘 API 已同步（点击打开设置）").clicked() {
+                            if aresp
+                                .on_hover_text("实盘 API 已同步（点击打开设置）")
+                                .clicked()
+                            {
                                 self.settings_tab = SettingsTab::Api;
                                 self.show_settings_modal = true;
                             }
@@ -801,25 +806,23 @@ impl MyRustTvApp {
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(
-                    screen,
-                    0.0,
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 90),
-                );
+                ui.painter()
+                    .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 90));
                 if resp.clicked() {
                     close = true;
                 }
             });
 
-        let sym_w = 440.0_f32;
-        let sym_h = 380.0_f32;
+        let sym_w = 440.0_f32.min((screen.width() - 24.0).max(260.0));
+        let sym_h = 380.0_f32.min((screen.height() - 28.0).max(220.0));
+        let top_offset = if screen.height() < 500.0 { 14.0 } else { 96.0 };
         egui::Window::new("品种搜索")
             .id(egui::Id::new("symbol_search_window"))
             .order(egui::Order::Foreground)
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 96.0))
+            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, top_offset))
             .fixed_size(Vec2::new(sym_w, sym_h))
             .frame(
                 Frame::none()
@@ -849,8 +852,14 @@ impl MyRustTvApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if top_icon_button(ui, false, "关闭 (Esc)", palette, draw_close_icon)
-                                            .clicked()
+                                        if top_icon_button(
+                                            ui,
+                                            false,
+                                            "关闭 (Esc)",
+                                            palette,
+                                            draw_close_icon,
+                                        )
+                                        .clicked()
                                         {
                                             close = true;
                                         }
@@ -926,7 +935,8 @@ impl MyRustTvApp {
                                                                 egui::Align::Center,
                                                             ),
                                                             |ui| {
-                                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                                ui.spacing_mut().item_spacing.x =
+                                                                    6.0;
                                                                 if accent_button(
                                                                     ui,
                                                                     "+ 加入自选",
@@ -941,11 +951,7 @@ impl MyRustTvApp {
                                                                     chosen = Some(sym.clone());
                                                                 }
                                                                 if ghost_button(
-                                                                    ui,
-                                                                    "打开",
-                                                                    52.0,
-                                                                    24.0,
-                                                                    palette,
+                                                                    ui, "打开", 52.0, 24.0, palette,
                                                                 )
                                                                 .clicked()
                                                                 {
@@ -1103,11 +1109,8 @@ impl MyRustTvApp {
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(
-                    screen,
-                    0.0,
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 90),
-                );
+                ui.painter()
+                    .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 90));
                 if resp.clicked() {
                     close = true;
                 }
@@ -1115,10 +1118,10 @@ impl MyRustTvApp {
 
         let mut api_action = None;
         let mut cfg_dirty = false;
-        let modal_w = 620.0_f32;
-        let modal_h = 440.0_f32;
+        let modal_w = 620.0_f32.min((screen.width() - 24.0).max(320.0));
+        let modal_h = 440.0_f32.min((screen.height() - 24.0).max(240.0));
         let header_h = 46.0_f32;
-        let sidebar_w = 152.0_f32;
+        let sidebar_w = if modal_w < 540.0 { 126.0 } else { 152.0 };
         let body_h = modal_h - header_h - 1.0;
         let content_w = modal_w - sidebar_w - 1.0;
 
@@ -1550,137 +1553,146 @@ impl MyRustTvApp {
                     Stroke::new(1.0_f32, palette.border),
                 );
 
-                ui.vertical_centered(|ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    const TOOLS: [(ToolKind, &str); 7] = [
-                        (ToolKind::Cursor, "指针 (1)"),
-                        (ToolKind::HorizontalLine, "水平线 (2)"),
-                        (ToolKind::TrendLine, "趋势线 (3)"),
-                        (ToolKind::Rectangle, "矩形区域 (4)"),
-                        (ToolKind::LongPosition, "做多盈亏比 (5)"),
-                        (ToolKind::ShortPosition, "做空盈亏比 (6)"),
-                        (ToolKind::Measure, "测距尺 (Shift+拖拽)"),
-                    ];
-                    for (tool, tip) in TOOLS {
-                        if rail_icon_button(
-                            ui,
-                            self.active_tool == tool,
-                            true,
-                            tip,
-                            palette,
-                            |painter, r, fg| draw_tool_icon(painter, r, fg, tool, palette),
-                        )
-                        .clicked()
-                        {
-                            self.active_tool = tool;
-                            self.chart_state.cancel_placing();
-                        }
-                    }
+                egui::ScrollArea::vertical()
+                    .id_salt("tool_bar_scroll")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            const TOOLS: [(ToolKind, &str); 7] = [
+                                (ToolKind::Cursor, "指针 (1)"),
+                                (ToolKind::HorizontalLine, "水平线 (2)"),
+                                (ToolKind::TrendLine, "趋势线 (3)"),
+                                (ToolKind::Rectangle, "矩形区域 (4)"),
+                                (ToolKind::LongPosition, "做多盈亏比 (5)"),
+                                (ToolKind::ShortPosition, "做空盈亏比 (6)"),
+                                (ToolKind::Measure, "测距尺 (Shift+拖拽)"),
+                            ];
+                            for (tool, tip) in TOOLS {
+                                if rail_icon_button(
+                                    ui,
+                                    self.active_tool == tool,
+                                    true,
+                                    tip,
+                                    palette,
+                                    |painter, r, fg| draw_tool_icon(painter, r, fg, tool, palette),
+                                )
+                                .clicked()
+                                {
+                                    self.active_tool = tool;
+                                    self.chart_state.cancel_placing();
+                                }
+                            }
 
-                    ui.add_space(4.0);
-                    let (div_rect, _) =
-                        ui.allocate_exact_size(egui::Vec2::new(24.0, 1.0), egui::Sense::hover());
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(div_rect.left(), div_rect.center().y),
-                            Pos2::new(div_rect.right(), div_rect.center().y),
-                        ],
-                        Stroke::new(1.0_f32, palette.border),
-                    );
-                    ui.add_space(4.0);
+                            ui.add_space(4.0);
+                            let (div_rect, _) = ui.allocate_exact_size(
+                                egui::Vec2::new(24.0, 1.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(div_rect.left(), div_rect.center().y),
+                                    Pos2::new(div_rect.right(), div_rect.center().y),
+                                ],
+                                Stroke::new(1.0_f32, palette.border),
+                            );
+                            ui.add_space(4.0);
 
-                    if rail_icon_button(
-                        ui,
-                        self.config.magnet_enabled,
-                        true,
-                        if cfg!(target_os = "macos") {
-                            "OHLC 磁吸 (M，按住 Cmd 临时反转)"
-                        } else {
-                            "OHLC 磁吸 (M，按住 Ctrl 临时反转)"
-                        },
-                        palette,
-                        draw_magnet_icon,
-                    )
-                    .clicked()
-                    {
-                        self.config.magnet_enabled = !self.config.magnet_enabled;
-                        self.save_config();
-                    }
-                    if rail_icon_button(
-                        ui,
-                        false,
-                        true,
-                        "重置视图 (R)",
-                        palette,
-                        draw_reset_icon,
-                    )
-                    .clicked()
-                    {
-                        self.need_reset_view = true;
-                    }
+                            if rail_icon_button(
+                                ui,
+                                self.config.magnet_enabled,
+                                true,
+                                if cfg!(target_os = "macos") {
+                                    "OHLC 磁吸 (M，按住 Cmd 临时反转)"
+                                } else {
+                                    "OHLC 磁吸 (M，按住 Ctrl 临时反转)"
+                                },
+                                palette,
+                                draw_magnet_icon,
+                            )
+                            .clicked()
+                            {
+                                self.config.magnet_enabled = !self.config.magnet_enabled;
+                                self.save_config();
+                            }
+                            if rail_icon_button(
+                                ui,
+                                false,
+                                true,
+                                "重置视图 (R)",
+                                palette,
+                                draw_reset_icon,
+                            )
+                            .clicked()
+                            {
+                                self.need_reset_view = true;
+                            }
 
-                    ui.add_space(4.0);
-                    let (div_rect2, _) =
-                        ui.allocate_exact_size(egui::Vec2::new(24.0, 1.0), egui::Sense::hover());
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(div_rect2.left(), div_rect2.center().y),
-                            Pos2::new(div_rect2.right(), div_rect2.center().y),
-                        ],
-                        Stroke::new(1.0_f32, palette.border),
-                    );
-                    ui.add_space(4.0);
+                            ui.add_space(4.0);
+                            let (div_rect2, _) = ui.allocate_exact_size(
+                                egui::Vec2::new(24.0, 1.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(div_rect2.left(), div_rect2.center().y),
+                                    Pos2::new(div_rect2.right(), div_rect2.center().y),
+                                ],
+                                Stroke::new(1.0_f32, palette.border),
+                            );
+                            ui.add_space(4.0);
 
-                    if rail_icon_button(
-                        ui,
-                        false,
-                        self.drawings.can_undo(),
-                        if cfg!(target_os = "macos") {
-                            "撤销 (Cmd+Z)"
-                        } else {
-                            "撤销 (Ctrl+Z)"
-                        },
-                        palette,
-                        draw_undo_icon,
-                    )
-                    .clicked()
-                        && self.drawings.undo()
-                    {
-                        self.drawings.save(&self.drawings_path);
-                    }
-                    if rail_icon_button(
-                        ui,
-                        false,
-                        self.drawings.can_redo(),
-                        if cfg!(target_os = "macos") {
-                            "重做 (Cmd+Shift+Z)"
-                        } else {
-                            "重做 (Ctrl+Y)"
-                        },
-                        palette,
-                        draw_redo_icon,
-                    )
-                    .clicked()
-                        && self.drawings.redo()
-                    {
-                        self.drawings.save(&self.drawings_path);
-                    }
-                    if rail_icon_button(
-                        ui,
-                        false,
-                        true,
-                        "清空当前币种画线",
-                        palette,
-                        draw_trash_icon,
-                    )
-                    .clicked()
-                        && self.drawings.clear_symbol(&self.config.symbol)
-                    {
-                        self.chart_state.selected_id = None;
-                        self.chart_state.edit_popup_id = None;
-                        self.drawings.save(&self.drawings_path);
-                    }
-                });
+                            if rail_icon_button(
+                                ui,
+                                false,
+                                self.drawings.can_undo(),
+                                if cfg!(target_os = "macos") {
+                                    "撤销 (Cmd+Z)"
+                                } else {
+                                    "撤销 (Ctrl+Z)"
+                                },
+                                palette,
+                                draw_undo_icon,
+                            )
+                            .clicked()
+                                && self.drawings.undo()
+                            {
+                                self.drawings.save(&self.drawings_path);
+                            }
+                            if rail_icon_button(
+                                ui,
+                                false,
+                                self.drawings.can_redo(),
+                                if cfg!(target_os = "macos") {
+                                    "重做 (Cmd+Shift+Z)"
+                                } else {
+                                    "重做 (Ctrl+Y)"
+                                },
+                                palette,
+                                draw_redo_icon,
+                            )
+                            .clicked()
+                                && self.drawings.redo()
+                            {
+                                self.drawings.save(&self.drawings_path);
+                            }
+                            if rail_icon_button(
+                                ui,
+                                false,
+                                true,
+                                "清空当前币种画线",
+                                palette,
+                                draw_trash_icon,
+                            )
+                            .clicked()
+                                && self.drawings.clear_symbol(&self.config.symbol)
+                            {
+                                self.chart_state.selected_id = None;
+                                self.chart_state.edit_popup_id = None;
+                                self.drawings.save(&self.drawings_path);
+                            }
+                        });
+                    });
             });
     }
 
@@ -1791,6 +1803,8 @@ impl MyRustTvApp {
                             true,
                             if cfg!(target_os = "macos") {
                                 "密钥已存入 macOS 钥匙串，正在同步账户...".into()
+                            } else if cfg!(target_os = "android") {
+                                "密钥已加密存入 Android 应用私有沙盒，正在同步账户...".into()
                             } else {
                                 "密钥已存入 Windows 凭据管理器，正在同步账户...".into()
                             },

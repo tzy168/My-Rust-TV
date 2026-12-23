@@ -198,8 +198,21 @@ impl Drawing {
     }
 
     pub fn hit_test(&self, pos: Pos2, transform: &ChartTransform) -> Option<HitPart> {
-        const HANDLE_R: f32 = 8.5;
-        const LINE_R: f32 = 6.5;
+        const HANDLE_R: f32 = if cfg!(target_os = "android") {
+            22.0
+        } else {
+            8.5
+        };
+        const LINE_R: f32 = if cfg!(target_os = "android") {
+            18.0
+        } else {
+            6.5
+        };
+        const BOX_EXPAND: f32 = if cfg!(target_os = "android") {
+            10.0
+        } else {
+            4.0
+        };
 
         for (idx, &h) in self.handles(transform).as_slice().iter().enumerate() {
             if pos.distance(h) <= HANDLE_R {
@@ -262,7 +275,7 @@ impl Drawing {
                     Pos2::new(x0.min(x1), y_tp.min(y_sl).min(y_en)),
                     Pos2::new(x0.max(x1), y_tp.max(y_sl).max(y_en)),
                 )
-                .expand(4.0);
+                .expand(BOX_EXPAND);
                 if rect.contains(pos) {
                     return Some(HitPart::Body);
                 }
@@ -620,8 +633,24 @@ mod tests {
             note: String::new(),
         };
         // 尝试把多单 TP 拖到入场下方、SL 拖到入场上方，均应被钳制
-        pos.move_handle(1, Anchor { ts_ms: 1_550_000, price: 80.0 }, false, false);
-        pos.move_handle(2, Anchor { ts_ms: 1_550_000, price: 120.0 }, false, false);
+        pos.move_handle(
+            1,
+            Anchor {
+                ts_ms: 1_550_000,
+                price: 80.0,
+            },
+            false,
+            false,
+        );
+        pos.move_handle(
+            2,
+            Anchor {
+                ts_ms: 1_550_000,
+                price: 120.0,
+            },
+            false,
+            false,
+        );
         if let DrawingKind::PositionBox {
             stop_price,
             target_price,
@@ -654,8 +683,14 @@ mod tests {
             note: String::new(),
         };
         let y = tf.price_to_y(150.0);
-        assert_eq!(tl.hit_test(Pos2::new(tf.time_to_x(1_800_000.0), y), &tf), Some(HitPart::Body));
-        assert_eq!(tl.hit_test(Pos2::new(tf.time_to_x(1_200_000.0), y), &tf), None);
+        assert_eq!(
+            tl.hit_test(Pos2::new(tf.time_to_x(1_800_000.0), y), &tf),
+            Some(HitPart::Body)
+        );
+        assert_eq!(
+            tl.hit_test(Pos2::new(tf.time_to_x(1_200_000.0), y), &tf),
+            None
+        );
     }
 
     #[test]

@@ -1,0 +1,44 @@
+plugins {
+    id("com.android.application")
+}
+
+android {
+    namespace = "io.github.tzy168.myrusttv"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "io.github.tzy168.myrusttv"
+        minSdk = 24
+        targetSdk = 34
+        versionCode = (findProperty("versionCode") ?: "1").toString().toInteger()
+        versionName = (findProperty("versionName") ?: "0.1.0").toString()
+        ndk {
+            abiFilters += ["arm64-v8a"]
+        }
+    }
+
+    signingConfigs {
+        def ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
+        if (ksPath != null && !ksPath.isEmpty() && file(ksPath).exists()) {
+            create("release") {
+                storeFile = file(ksPath)
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled = false
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+}

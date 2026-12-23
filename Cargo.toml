@@ -3,16 +3,18 @@ name = "my-rust-tv"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Lightweight native desktop charting and trading client for Binance USD-M Perpetual Futures"
+description = "Lightweight native desktop and Android charting and trading client for Binance USD-M Perpetual Futures"
+
+[lib]
+name = "my_rust_tv"
+crate-type = ["rlib"]
 
 [dependencies]
 eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow"] }
 egui = "0.29"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
-tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
-tokio-native-tls = "0.3"
-native-tls = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake"] }
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -22,6 +24,12 @@ hmac = "0.12"
 sha2 = "0.10"
 hex = "0.4"
 rust_decimal = { version = "1", features = ["serde-str"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
+tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
+tokio-native-tls = "0.3"
+native-tls = "0.2"
 keyring = "3"
 
 [target.'cfg(windows)'.dependencies]
@@ -38,6 +46,18 @@ winresource = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "android-native-activity"] }
+winit = { version = "0.30", features = ["android-native-activity"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+webpki-roots = "0.26"
+android_logger = "0.14"
+log = "0.4"
 
 [profile.release]
 lto = "thin"

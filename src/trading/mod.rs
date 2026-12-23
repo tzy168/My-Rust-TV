@@ -25,10 +25,14 @@ const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const USER_WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 const USER_WS_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
+#[cfg(not(target_os = "android"))]
 const KEYRING_SERVICE: &str = "My-Rust-TV";
+#[cfg(not(target_os = "android"))]
 const KEYRING_API_KEY: &str = "binance_api_key";
+#[cfg(not(target_os = "android"))]
 const KEYRING_API_SECRET: &str = "binance_api_secret";
 
+#[cfg(not(target_os = "android"))]
 pub fn load_credentials() -> Option<(String, String)> {
     let k = keyring::Entry::new(KEYRING_SERVICE, KEYRING_API_KEY)
         .ok()?
@@ -45,6 +49,7 @@ pub fn load_credentials() -> Option<(String, String)> {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn save_credentials(api_key: &str, api_secret: &str) -> Result<(), String> {
     let (k, s) = (api_key.trim(), api_secret.trim());
     if k.is_empty() || s.is_empty() {
@@ -61,6 +66,7 @@ pub fn save_credentials(api_key: &str, api_secret: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn delete_credentials() -> Result<(), String> {
     for key in [KEYRING_API_KEY, KEYRING_API_SECRET] {
         if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, key) {
@@ -68,6 +74,218 @@ pub fn delete_credentials() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "android", test))]
+mod sealed_store {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    type HmacSha256 = Hmac<Sha256>;
+    const MAGIC: &[u8; 4] = b"MTV1";
+
+    fn keystream_block(master_key: &[u8; 32], nonce: &[u8; 16], counter: u32) -> [u8; 32] {
+        let mut mac = HmacSha256::new_from_slice(master_key).expect("HMAC accepts any key length");
+        mac.update(b"enc");
+        mac.update(nonce);
+        mac.update(&counter.to_be_bytes());
+        let out = mac.finalize().into_bytes();
+        let mut block = [0u8; 32];
+        block.copy_from_slice(&out);
+        block
+    }
+
+    fn compute_tag(master_key: &[u8; 32], nonce: &[u8; 16], ciphertext: &[u8]) -> [u8; 32] {
+        let mut mac = HmacSha256::new_from_slice(master_key).expect("HMAC accepts any key length");
+        mac.update(b"mac");
+        mac.update(MAGIC);
+        mac.update(nonce);
+        mac.update(ciphertext);
+        let out = mac.finalize().into_bytes();
+        let mut tag = [0u8; 32];
+        tag.copy_from_slice(&out);
+        tag
+    }
+
+    pub(super) fn seal(master_key: &[u8; 32], nonce: &[u8; 16], plaintext: &[u8]) -> Vec<u8> {
+        let mut ct = Vec::with_capacity(plaintext.len());
+        for (i, chunk) in plaintext.chunks(32).enumerate() {
+            let ks = keystream_block(master_key, nonce, i as u32);
+            for (b, k) in chunk.iter().zip(ks.iter()) {
+                ct.push(b ^ k);
+            }
+        }
+        let tag = compute_tag(master_key, nonce, &ct);
+        let mut out = Vec::with_capacity(4 + 16 + ct.len() + 32);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(nonce);
+        out.extend_from_slice(&ct);
+        out.extend_from_slice(&tag);
+        out
+    }
+
+    pub(super) fn open(master_key: &[u8; 32], blob: &[u8]) -> Option<Vec<u8>> {
+        if blob.len() < 4 + 16 + 32 || &blob[..4] != MAGIC {
+            return None;
+        }
+        let mut nonce = [0u8; 16];
+        nonce.copy_from_slice(&blob[4..20]);
+        let ct = &blob[20..blob.len() - 32];
+        let tag = &blob[blob.len() - 32..];
+        let expected = compute_tag(master_key, &nonce, ct);
+        let mut diff = 0u8;
+        for (a, b) in tag.iter().zip(expected.iter()) {
+            diff |= a ^ b;
+        }
+        if diff != 0 {
+            return None;
+        }
+        let mut pt = Vec::with_capacity(ct.len());
+        for (i, chunk) in ct.chunks(32).enumerate() {
+            let ks = keystream_block(master_key, &nonce, i as u32);
+            for (b, k) in chunk.iter().zip(ks.iter()) {
+                pt.push(b ^ k);
+            }
+        }
+        Some(pt)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn seal_open_roundtrip_and_tamper_detect() {
+            let key = [0x42u8; 32];
+            let nonce = [0x11u8; 16];
+            let pt = br#"{"api_key":"abc","api_secret":"xyz1234567890"}"#;
+            let blob = seal(&key, &nonce, pt);
+            assert_eq!(open(&key, &blob).as_deref(), Some(pt.as_slice()));
+            let mut tampered = blob.clone();
+            tampered[25] ^= 0x01;
+            assert!(open(&key, &tampered).is_none());
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+mod android_creds {
+    use super::sealed_store;
+    use std::fs::{self, OpenOptions};
+    use std::io::{Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::{Path, PathBuf};
+
+    fn key_path() -> PathBuf {
+        crate::model::app_data_dir().join(".cred_key")
+    }
+
+    fn cred_path() -> PathBuf {
+        crate::model::app_data_dir().join("credentials.enc")
+    }
+
+    fn read_random_bytes<const N: usize>() -> Result<[u8; N], String> {
+        let mut buf = [0u8; N];
+        let mut f =
+            fs::File::open("/dev/urandom").map_err(|e| format!("读取系统随机数失败: {e}"))?;
+        f.read_exact(&mut buf)
+            .map_err(|e| format!("读取随机数不足: {e}"))?;
+        Ok(buf)
+    }
+
+    fn write_private_file(path: &Path, data: &[u8]) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建凭据目录失败: {e}"))?;
+        }
+        let tmp = path.with_extension("tmp");
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("创建凭据文件失败: {e}"))?;
+        f.write_all(data)
+            .map_err(|e| format!("写入凭据文件失败: {e}"))?;
+        f.sync_all().ok();
+        fs::rename(&tmp, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("保存凭据文件失败: {e}")
+        })
+    }
+
+    fn load_or_create_master_key() -> Result<[u8; 32], String> {
+        let path = key_path();
+        if let Ok(bytes) = fs::read(&path) {
+            if bytes.len() == 32 {
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&bytes);
+                return Ok(key);
+            }
+        }
+        let key = read_random_bytes::<32>()?;
+        write_private_file(&path, &key)?;
+        Ok(key)
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct StoredCreds {
+        api_key: String,
+        api_secret: String,
+    }
+
+    pub fn load() -> Option<(String, String)> {
+        let key_bytes = fs::read(key_path()).ok()?;
+        if key_bytes.len() != 32 {
+            return None;
+        }
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&key_bytes);
+        let blob = fs::read(cred_path()).ok()?;
+        let pt = sealed_store::open(&key, &blob)?;
+        let creds: StoredCreds = serde_json::from_slice(&pt).ok()?;
+        if creds.api_key.trim().is_empty() || creds.api_secret.trim().is_empty() {
+            None
+        } else {
+            Some((creds.api_key, creds.api_secret))
+        }
+    }
+
+    pub fn save(api_key: &str, api_secret: &str) -> Result<(), String> {
+        let (k, s) = (api_key.trim(), api_secret.trim());
+        if k.is_empty() || s.is_empty() {
+            return Err("API Key 和 Secret 不能为空".to_string());
+        }
+        let key = load_or_create_master_key()?;
+        let nonce = read_random_bytes::<16>()?;
+        let payload = serde_json::to_vec(&StoredCreds {
+            api_key: k.to_string(),
+            api_secret: s.to_string(),
+        })
+        .map_err(|e| format!("序列化凭据失败: {e}"))?;
+        let blob = sealed_store::seal(&key, &nonce, &payload);
+        write_private_file(&cred_path(), &blob)
+    }
+
+    pub fn delete() -> Result<(), String> {
+        let _ = fs::remove_file(cred_path());
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "android")]
+pub fn load_credentials() -> Option<(String, String)> {
+    android_creds::load()
+}
+
+#[cfg(target_os = "android")]
+pub fn save_credentials(api_key: &str, api_secret: &str) -> Result<(), String> {
+    android_creds::save(api_key, api_secret)
+}
+
+#[cfg(target_os = "android")]
+pub fn delete_credentials() -> Result<(), String> {
+    android_creds::delete()
 }
 
 #[derive(Default, Clone)]
@@ -137,7 +355,12 @@ fn with_auth_write(auth: &RwLock<TradingAuthState>, f: impl FnOnce(&mut TradingA
     f(&mut guard);
 }
 
-fn send_event(tx: &Sender<(u64, TradeEvent)>, session_id: u64, ev: TradeEvent, ctx: &egui::Context) {
+fn send_event(
+    tx: &Sender<(u64, TradeEvent)>,
+    session_id: u64,
+    ev: TradeEvent,
+    ctx: &egui::Context,
+) {
     let _ = tx.send((session_id, ev));
     ctx.request_repaint();
 }
@@ -152,7 +375,12 @@ fn send_action(
     if !ok {
         crate::log_warn!("交易操作失败: {message}");
     }
-    send_event(tx, session_id, TradeEvent::ActionResult { ok, message }, ctx);
+    send_event(
+        tx,
+        session_id,
+        TradeEvent::ActionResult { ok, message },
+        ctx,
+    );
 }
 
 pub(crate) async fn sync_server_time(client: &reqwest::Client) -> i64 {
@@ -266,7 +494,12 @@ async fn read_user_ws<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    send_event(tx, session_id, TradeEvent::Status(TradeConnectionStatus::Synced), ctx);
+    send_event(
+        tx,
+        session_id,
+        TradeEvent::Status(TradeConnectionStatus::Synced),
+        ctx,
+    );
 
     let mut keepalive = tokio::time::interval(Duration::from_secs(30 * 60));
     keepalive.tick().await;
@@ -389,14 +622,24 @@ impl TradingService {
         });
         let tx = self.tx.clone();
         let auth = self.auth.clone();
-        send_event(&tx, sid, TradeEvent::Status(TradeConnectionStatus::Connecting), &ctx);
+        send_event(
+            &tx,
+            sid,
+            TradeEvent::Status(TradeConnectionStatus::Connecting),
+            &ctx,
+        );
 
         let handle = self.rt.spawn(async move {
             let client = match build_http_client(&proxy_url) {
                 Ok(c) => c,
                 Err(e) => {
                     crate::log_warn!("实盘 HTTP 客户端初始化失败: {e}");
-                    send_event(&tx, sid, TradeEvent::Status(TradeConnectionStatus::Error(e)), &ctx);
+                    send_event(
+                        &tx,
+                        sid,
+                        TradeEvent::Status(TradeConnectionStatus::Error(e)),
+                        &ctx,
+                    );
                     return;
                 }
             };
@@ -442,7 +685,12 @@ impl TradingService {
                     }
                     Err(e) => {
                         crate::log_warn!("拉取账户快照失败: {e}");
-                        send_event(&tx, sid, TradeEvent::Status(TradeConnectionStatus::Error(e)), &ctx);
+                        send_event(
+                            &tx,
+                            sid,
+                            TradeEvent::Status(TradeConnectionStatus::Error(e)),
+                            &ctx,
+                        );
                         tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
                         backoff_secs = (backoff_secs * 2).min(15);
                         continue;
@@ -454,7 +702,12 @@ impl TradingService {
                     Ok(lk) => lk,
                     Err(e) => {
                         crate::log_warn!("创建 listenKey 失败: {e}");
-                        send_event(&tx, sid, TradeEvent::Status(TradeConnectionStatus::Error(e)), &ctx);
+                        send_event(
+                            &tx,
+                            sid,
+                            TradeEvent::Status(TradeConnectionStatus::Error(e)),
+                            &ctx,
+                        );
                         tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
                         backoff_secs = (backoff_secs * 2).min(15);
                         continue;
@@ -486,7 +739,12 @@ impl TradingService {
                 };
                 if let Err(e) = res {
                     crate::log_warn!("账户 WS 断开: {e}");
-                    send_event(&tx, sid, TradeEvent::Status(TradeConnectionStatus::Error(e)), &ctx);
+                    send_event(
+                        &tx,
+                        sid,
+                        TradeEvent::Status(TradeConnectionStatus::Error(e)),
+                        &ctx,
+                    );
                 }
                 tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
                 backoff_secs = (backoff_secs * 2).min(15);
@@ -542,7 +800,9 @@ impl TradingService {
                     let mut note = format!("已提交 {} {} {}", req.symbol, req.side.cn(), qty_str);
 
                     if has_brackets && !filled_now {
-                        note.push_str("（限价挂单尚未成交，为防无仓拒单/孤儿单，未自动预挂止盈止损）");
+                        note.push_str(
+                            "（限价挂单尚未成交，为防无仓拒单/孤儿单，未自动预挂止盈止损）",
+                        );
                     } else {
                         for (price_opt, is_tp, label) in [
                             (req.stop_loss, false, "止损"),
@@ -626,7 +886,13 @@ impl TradingService {
             };
             let price_dec = align_opt(raw_p, tick);
             if price_dec <= Decimal::ZERO {
-                return send_action(&tx, sid, &ctx, false, "改价失败: 价格必须大于 0".to_string());
+                return send_action(
+                    &tx,
+                    sid,
+                    &ctx,
+                    false,
+                    "改价失败: 价格必须大于 0".to_string(),
+                );
             }
             let price_str = format_decimal_clean(price_dec);
 

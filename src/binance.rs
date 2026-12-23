@@ -4,6 +4,8 @@ use serde::Deserialize;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
+#[cfg(target_os = "android")]
+use std::sync::Once;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -12,6 +14,21 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 use url::Url;
+
+#[cfg(target_os = "android")]
+type ProxyTlsStream = tokio_rustls::client::TlsStream<TcpStream>;
+#[cfg(not(target_os = "android"))]
+type ProxyTlsStream = tokio_native_tls::TlsStream<TcpStream>;
+
+#[cfg(target_os = "android")]
+static TLS_INIT: Once = Once::new();
+
+pub(crate) fn ensure_tls_provider() {
+    #[cfg(target_os = "android")]
+    TLS_INIT.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
 
 pub(crate) const REST_BASE: &str = "https://fapi.binance.com";
 pub(crate) const WS_BASE: &str = "wss://fstream.binance.com/ws";
@@ -103,6 +120,7 @@ pub(crate) fn normalize_proxy(proxy_url: &str) -> Option<String> {
 }
 
 pub(crate) fn build_http_client(proxy_url: &str) -> Result<reqwest::Client, String> {
+    ensure_tls_provider();
     let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
     if let Some(proxy) = normalize_proxy(proxy_url) {
         builder = builder.proxy(
@@ -225,7 +243,7 @@ where
 pub(crate) async fn connect_ws_via_http_proxy(
     ws_url: &str,
     proxy_url: &str,
-) -> Result<WebSocketStream<tokio_native_tls::TlsStream<TcpStream>>, String> {
+) -> Result<WebSocketStream<ProxyTlsStream>, String> {
     tokio::time::timeout(
         WS_CONNECT_TIMEOUT,
         connect_ws_via_http_proxy_inner(ws_url, proxy_url),
@@ -237,7 +255,8 @@ pub(crate) async fn connect_ws_via_http_proxy(
 async fn connect_ws_via_http_proxy_inner(
     ws_url: &str,
     proxy_url: &str,
-) -> Result<WebSocketStream<tokio_native_tls::TlsStream<TcpStream>>, String> {
+) -> Result<WebSocketStream<ProxyTlsStream>, String> {
+    ensure_tls_provider();
     let proxy = Url::parse(proxy_url).map_err(|e| format!("代理 URL 无效: {e}"))?;
     let proxy_host = proxy.host_str().ok_or("代理缺少主机名")?;
     let proxy_port = proxy.port_or_known_default().unwrap_or(8080);
@@ -287,13 +306,32 @@ async fn connect_ws_via_http_proxy_inner(
         return Err(format!("代理 CONNECT 拒绝: {first_line}"));
     }
 
-    let native_connector =
-        native_tls::TlsConnector::new().map_err(|e| format!("初始化 TLS 失败: {e}"))?;
-    let connector = tokio_native_tls::TlsConnector::from(native_connector);
-    let tls_stream = connector
-        .connect(target_host, tcp)
-        .await
-        .map_err(|e| format!("TLS 握手失败: {e}"))?;
+    #[cfg(target_os = "android")]
+    let tls_stream = {
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls_config = rustls::ClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
+        let server_name = rustls_pki_types::ServerName::try_from(target_host.to_string())
+            .map_err(|_| format!("无效 TLS 主机名: {target_host}"))?;
+        connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| format!("TLS 握手失败: {e}"))?
+    };
+
+    #[cfg(not(target_os = "android"))]
+    let tls_stream = {
+        let native_connector =
+            native_tls::TlsConnector::new().map_err(|e| format!("初始化 TLS 失败: {e}"))?;
+        let connector = tokio_native_tls::TlsConnector::from(native_connector);
+        connector
+            .connect(target_host, tcp)
+            .await
+            .map_err(|e| format!("TLS 握手失败: {e}"))?
+    };
 
     let (ws, _) = tokio_tungstenite::client_async(ws_url, tls_stream)
         .await
@@ -509,16 +547,17 @@ impl BinanceFeed {
         let tx = self.tx.clone();
 
         let handle = self.rt.spawn(async move {
-            let (candles, reached_end) = match fetch_klines(&client, &symbol, tf, 500, Some(end_time)).await {
-                Ok(c) => {
-                    let end = c.is_empty();
-                    (c, end)
-                }
-                Err(err) => {
-                    crate::log_warn!("加载更早历史 K 线失败 ({symbol}): {err}");
-                    (Vec::new(), false)
-                }
-            };
+            let (candles, reached_end) =
+                match fetch_klines(&client, &symbol, tf, 500, Some(end_time)).await {
+                    Ok(c) => {
+                        let end = c.is_empty();
+                        (c, end)
+                    }
+                    Err(err) => {
+                        crate::log_warn!("加载更早历史 K 线失败 ({symbol}): {err}");
+                        (Vec::new(), false)
+                    }
+                };
             let _ = tx.send(MarketEvent::HistoryLoaded {
                 request_id: req_id,
                 candles,

@@ -2,6 +2,16 @@ use crate::chart::FvgConfig;
 use crate::theme::{CandleStyle, ThemeMode};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "android")]
+use std::sync::OnceLock;
+
+#[cfg(target_os = "android")]
+static DATA_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+#[cfg(target_os = "android")]
+pub fn set_app_data_dir_override(dir: PathBuf) {
+    let _ = DATA_DIR_OVERRIDE.set(dir);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Candle {
@@ -162,6 +172,13 @@ impl Default for AppConfig {
 }
 
 pub fn app_data_dir() -> PathBuf {
+    #[cfg(target_os = "android")]
+    if let Some(base) = DATA_DIR_OVERRIDE.get() {
+        let dir = base.join("My-Rust-TV");
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
+    }
+
     #[cfg(windows)]
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)

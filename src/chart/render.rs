@@ -435,7 +435,8 @@ pub fn draw_single_drawing(
                 Pos2::new(x1, y_entry),
                 visible_bounds,
             ) {
-                plot_painter.line_segment([ea, eb], Stroke::new(1.4_f32, palette.position_entry_line));
+                plot_painter
+                    .line_segment([ea, eb], Stroke::new(1.4_f32, palette.position_entry_line));
             }
 
             let m = calc_position_metrics(
@@ -467,10 +468,22 @@ pub fn draw_single_drawing(
     }
 
     if selected {
+        let handle_r = if cfg!(target_os = "android") {
+            7.0
+        } else {
+            4.5
+        };
         let handle_stroke = Stroke::new(1.5_f32, palette.handle_stroke);
         for &h in d.handles(transform).as_slice() {
-            plot_painter.circle_filled(h, 4.5, palette.handle_fill);
-            plot_painter.circle_stroke(h, 4.5, handle_stroke);
+            if cfg!(target_os = "android") {
+                plot_painter.circle_stroke(
+                    h,
+                    12.0,
+                    Stroke::new(1.0_f32, palette.accent.linear_multiply(0.45)),
+                );
+            }
+            plot_painter.circle_filled(h, handle_r, palette.handle_fill);
+            plot_painter.circle_stroke(h, handle_r, handle_stroke);
         }
     }
 }
@@ -544,7 +557,10 @@ pub fn draw_price_badge(
     fg: Color32,
     height: f32,
 ) {
-    let clamped_y = y.clamp(axis_rect.top() + height * 0.5, axis_rect.bottom() - height * 0.5);
+    let clamped_y = y.clamp(
+        axis_rect.top() + height * 0.5,
+        axis_rect.bottom() - height * 0.5,
+    );
     let rect = Rect::from_min_max(
         Pos2::new(axis_rect.left() + 1.0, clamped_y - height * 0.5),
         Pos2::new(axis_rect.right() - 1.0, clamped_y + height * 0.5),
@@ -572,7 +588,10 @@ pub fn draw_time_badge(
         .map(|d| d.format("%m-%d %H:%M").to_string())
         .unwrap_or_default();
     let w = 90.0_f32;
-    let cx = x.clamp(axis_rect.left() + w * 0.5 + 1.0, axis_rect.right() - w * 0.5 - 1.0);
+    let cx = x.clamp(
+        axis_rect.left() + w * 0.5 + 1.0,
+        axis_rect.right() - w * 0.5 - 1.0,
+    );
     let rect = Rect::from_center_size(
         Pos2::new(cx, axis_rect.center().y),
         Vec2::new(w, axis_rect.height() - 4.0),
@@ -607,7 +626,11 @@ pub fn draw_ohlc_hud(
     if let Some(c) = candle {
         let chg = c.close - c.open;
         let pct = (chg / c.open.max(1e-9)) * 100.0;
-        let val_col = if chg >= 0.0 { palette.bull } else { palette.bear };
+        let val_col = if chg >= 0.0 {
+            palette.bull
+        } else {
+            palette.bear
+        };
         let pairs: Vec<(&str, String, Color32)> = vec![
             ("开 ", format_price(c.open), val_col),
             ("高 ", format_price(c.high), val_col),

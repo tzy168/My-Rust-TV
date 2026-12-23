@@ -25,11 +25,13 @@ use render::{
 
 const PRICE_AXIS_W: f32 = 78.0;
 const TIME_AXIS_H: f32 = 26.0;
+const TOUCH_LIFT_Y: f32 = 28.0;
 
 #[derive(Debug, Clone)]
 struct PlacingState {
     tool: ToolKind,
     start: Anchor,
+    drag_started: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +71,8 @@ pub struct ChartInteractionState {
     dragging_order: Option<(OpenOrder, f64)>,
     measure: Option<(Anchor, Anchor)>,
     measuring_active: bool,
+    horizontal_lock: bool,
+    touch_mode: bool,
 }
 
 impl ChartInteractionState {
@@ -227,17 +231,57 @@ pub fn render_chart(
         }
     }
 
-    // Scroll wheel & trackpad pinch zoom on plot, price axis (vertical), and time axis (horizontal)
-    let (scroll_x, scroll_y, zoom_delta, ctrl_held, shift_held, pointer_pos) = ui.ctx().input(|i| {
+    // Scroll wheel, trackpad pinch & touch multi-touch zoom
+    let (
+        scroll_x,
+        scroll_y,
+        zoom_delta,
+        ctrl_held,
+        shift_held,
+        raw_pointer_pos,
+        multi_touch,
+        is_touch_active,
+    ) = ui.ctx().input(|i| {
+        let mt = i.multi_touch();
+        let any_touch = i.any_touches();
+        let pos = if any_touch {
+            i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())
+        } else {
+            i.pointer.hover_pos().or_else(|| i.pointer.interact_pos())
+        };
         (
             i.smooth_scroll_delta.x,
             i.smooth_scroll_delta.y,
             i.zoom_delta(),
             i.modifiers.ctrl || i.modifiers.command,
             i.modifiers.shift,
-            i.pointer.hover_pos(),
+            pos,
+            mt,
+            any_touch,
         )
     });
+    if is_touch_active {
+        state.touch_mode = true;
+    } else if !cfg!(target_os = "android") && raw_pointer_pos.is_some() {
+        state.touch_mode = false;
+    }
+    let touch_ui = cfg!(target_os = "android") || state.touch_mode;
+    let effective_shift = shift_held || state.horizontal_lock;
+    let should_lift_touch = is_touch_active
+        && (state.placing.is_some()
+            || matches!(
+                state.dragging.as_ref().map(|d| d.part),
+                Some(HitPart::Handle(_))
+            )
+            || state.measuring_active);
+    let pointer_pos = raw_pointer_pos.map(|p| {
+        if should_lift_touch {
+            Pos2::new(p.x, (p.y - TOUCH_LIFT_Y).max(plot_rect.top() + 2.0))
+        } else {
+            p
+        }
+    });
+
     let compute_zoom_factor = |primary_scroll: f32| -> Option<f64> {
         if (zoom_delta - 1.0).abs() > 1e-4 {
             Some((1.0 / zoom_delta as f64).clamp(0.5, 2.0))
@@ -247,7 +291,31 @@ pub fn render_chart(
             None
         }
     };
-    if price_resp.hovered() {
+    if let Some(mt) = multi_touch {
+        if plot_rect.contains(mt.start_pos) {
+            if (mt.zoom_delta - 1.0).abs() > 1e-4 {
+                let factor = (1.0 / mt.zoom_delta as f64).clamp(0.5, 2.0);
+                transform.zoom_x(mt.start_pos.x, factor, interval_ms);
+            }
+            if mt.translation_delta != Vec2::ZERO {
+                transform.pan(mt.translation_delta.x, mt.translation_delta.y);
+            }
+            if transform.viewport.auto_fit_y {
+                transform.fit_y_to_candles(candles);
+            }
+            if let Some(first) = candles.first() {
+                if transform.viewport.t_min <= (first.open_time + interval_ms * 20) as f64 {
+                    out.need_older_history = true;
+                }
+            }
+        }
+        if state.dragging.as_ref().is_some_and(|d| !d.pushed_undo) {
+            state.dragging = None;
+        }
+        if state.placing.as_ref().is_some_and(|p| p.drag_started) {
+            state.placing = None;
+        }
+    } else if price_resp.hovered() {
         let scroll = if scroll_y.abs() >= scroll_x.abs() {
             scroll_y
         } else {
@@ -298,10 +366,11 @@ pub fn render_chart(
 
     let use_magnet = (*magnet_enabled ^ ctrl_held)
         && (*active_tool != ToolKind::Cursor || state.dragging.is_some());
+    let snap_dist = if touch_ui { 34.0 } else { 24.0 };
     let mut snapped_ring: Option<Pos2> = None;
     let resolve_anchor = |pos: Pos2, tf: &ChartTransform, ring: &mut Option<Pos2>| -> Anchor {
         if use_magnet {
-            if let Some((a, sp)) = snap_to_ohlc(pos, candles, tf, interval_ms, 24.0) {
+            if let Some((a, sp)) = snap_to_ohlc(pos, candles, tf, interval_ms, snap_dist) {
                 *ring = Some(sp);
                 return a;
             }
@@ -318,26 +387,30 @@ pub fn render_chart(
         }
     }
 
-    handle_plot_mouse(
-        &plot_resp,
-        plot_rect,
-        symbol,
-        tf,
-        interval_ms,
-        candles,
-        default_risk_usdt,
-        shift_held,
-        pointer_pos,
-        positions,
-        open_orders,
-        &mut transform,
-        active_tool,
-        drawings,
-        state,
-        &resolve_anchor,
-        &mut snapped_ring,
-        &mut out,
-    );
+    if multi_touch.is_none() {
+        handle_plot_mouse(
+            &plot_resp,
+            plot_rect,
+            symbol,
+            tf,
+            interval_ms,
+            candles,
+            default_risk_usdt,
+            effective_shift,
+            pointer_pos,
+            touch_ui,
+            is_touch_active,
+            positions,
+            open_orders,
+            &mut transform,
+            active_tool,
+            drawings,
+            state,
+            &resolve_anchor,
+            &mut snapped_ring,
+            &mut out,
+        );
+    }
 
     *viewport = transform.viewport;
 
@@ -378,7 +451,9 @@ pub fn render_chart(
     if candles.is_empty() {
         let msg = match status {
             ConnectionStatus::Connecting => format!("正在加载 {symbol} 永续合约行情..."),
-            ConnectionStatus::Error(_) => "连接失败，请点击右上角「设置 → 网络与代理」配置后重连".to_string(),
+            ConnectionStatus::Error(_) => {
+                "连接失败，请点击右上角「设置 → 网络与代理」配置后重连".to_string()
+            }
             _ => format!("暂无 {symbol} K 线数据"),
         };
         plot_painter.text(
@@ -474,7 +549,7 @@ pub fn render_chart(
     if let (Some(placing), Some(pos)) = (&state.placing, pointer_pos) {
         if plot_rect.contains(pos) {
             let mut end = resolve_anchor(pos, &transform, &mut snapped_ring);
-            if placing.tool == ToolKind::TrendLine && shift_held {
+            if placing.tool == ToolKind::TrendLine && effective_shift {
                 end.price = placing.start.price;
             }
             let preview_kind = match placing.tool {
@@ -530,6 +605,23 @@ pub fn render_chart(
 
     if let Some(ring_pos) = snapped_ring {
         plot_painter.circle_stroke(ring_pos, 5.5, Stroke::new(1.5_f32, palette.magnet_ring));
+    }
+
+    // Guide line from finger to lifted anchor point during precision touch drawing/editing
+    if should_lift_touch {
+        if let (Some(raw_p), Some(lifted_p)) = (raw_pointer_pos, pointer_pos) {
+            if plot_rect.contains(lifted_p) {
+                draw_dashed_segment(
+                    &plot_painter,
+                    raw_p,
+                    lifted_p,
+                    Stroke::new(1.0_f32, palette.accent.linear_multiply(0.55)),
+                    3.0,
+                    3.0,
+                );
+                plot_painter.circle_stroke(lifted_p, 4.0, Stroke::new(1.5_f32, palette.accent));
+            }
+        }
     }
 
     // Crosshair & Top-left OHLC HUD
@@ -593,8 +685,18 @@ pub fn render_chart(
 
     // Draw corner A / L buttons (TradingView classic style)
     for (rect, label, active, hovered) in [
-        (auto_rect, "A", transform.viewport.auto_fit_y, auto_btn_resp.hovered()),
-        (log_rect, "L", transform.viewport.log_scale, log_btn_resp.hovered()),
+        (
+            auto_rect,
+            "A",
+            transform.viewport.auto_fit_y,
+            auto_btn_resp.hovered(),
+        ),
+        (
+            log_rect,
+            "L",
+            transform.viewport.log_scale,
+            log_btn_resp.hovered(),
+        ),
     ] {
         let bg = if active {
             palette.active_fill
@@ -637,6 +739,21 @@ pub fn render_chart(
                 state.selected_id = None;
             }
         }
+    }
+
+    if touch_ui && !candles.is_empty() {
+        render_touch_bars(
+            ui.ctx(),
+            plot_rect,
+            symbol,
+            tf,
+            &transform,
+            active_tool,
+            drawings,
+            state,
+            palette,
+            &mut out,
+        );
     }
 
     out
@@ -737,6 +854,8 @@ fn handle_plot_mouse(
     default_risk_usdt: f64,
     shift_held: bool,
     pointer_pos: Option<Pos2>,
+    touch_ui: bool,
+    is_touch_active: bool,
     positions: &[PositionInfo],
     open_orders: &[OpenOrder],
     transform: &mut ChartTransform,
@@ -861,6 +980,7 @@ fn handle_plot_mouse(
                             state.placing = Some(PlacingState {
                                 tool: *active_tool,
                                 start: anchor,
+                                drag_started: false,
                             });
                         }
                     }
@@ -883,7 +1003,9 @@ fn handle_plot_mouse(
         if state.dragging.is_some() {
             plot_resp.ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
         } else if state.dragging_order.is_some() {
-            plot_resp.ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            plot_resp
+                .ctx
+                .set_cursor_icon(egui::CursorIcon::ResizeVertical);
         } else if let Some(pos) = pointer_pos {
             if let Some((id, part)) = hit_test_topmost(drawings, symbol, tf, pos, transform) {
                 let is_selected = state.selected_id == Some(id);
@@ -895,25 +1017,51 @@ fn handle_plot_mouse(
                     };
                     plot_resp.ctx.set_cursor_icon(icon);
                 } else {
-                    plot_resp.ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    plot_resp
+                        .ctx
+                        .set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
             } else if hit_test_order_line(symbol, open_orders, pos, plot_rect, transform).is_some()
             {
-                plot_resp.ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                plot_resp
+                    .ctx
+                    .set_cursor_icon(egui::CursorIcon::ResizeVertical);
             }
         }
     }
 
     if plot_resp.drag_started() {
         if let Some(pos) = plot_resp.interact_pointer_pos() {
-            if *active_tool == ToolKind::Cursor && shift_held {
+            let touch_draw_pos = if is_touch_active {
+                Pos2::new(pos.x, (pos.y - TOUCH_LIFT_Y).max(plot_rect.top() + 2.0))
+            } else {
+                pos
+            };
+            if touch_ui
+                && matches!(*active_tool, ToolKind::TrendLine | ToolKind::Rectangle)
+                && state.placing.is_none()
+            {
+                let anchor = resolve_anchor(touch_draw_pos, transform, snapped_ring);
+                state.placing = Some(PlacingState {
+                    tool: *active_tool,
+                    start: anchor,
+                    drag_started: true,
+                });
+            } else if touch_ui && *active_tool == ToolKind::Measure {
+                let anchor = resolve_anchor(touch_draw_pos, transform, snapped_ring);
+                state.measure = Some((anchor, anchor));
+                state.measuring_active = true;
+            } else if *active_tool == ToolKind::Cursor && shift_held {
                 let anchor = resolve_anchor(pos, transform, snapped_ring);
                 state.measure = Some((anchor, anchor));
                 state.measuring_active = true;
             } else if *active_tool == ToolKind::Cursor {
                 // Only allow dragging the currently selected drawing (prevents accidental drags while panning)
                 if let Some(sel_id) = state.selected_id {
-                    if let Some(d) = drawings.get(sel_id).filter(|d| !d.locked && d.is_visible_on(symbol, tf)) {
+                    if let Some(d) = drawings
+                        .get(sel_id)
+                        .filter(|d| !d.locked && d.is_visible_on(symbol, tf))
+                    {
                         if let Some(part) = d.hit_test(pos, transform) {
                             state.dragging = Some(DragState {
                                 id: sel_id,
@@ -994,7 +1142,43 @@ fn handle_plot_mouse(
     }
 
     if plot_resp.drag_stopped() {
-        if state.measuring_active && *active_tool == ToolKind::Cursor {
+        if let Some(mut placing) = state.placing.take() {
+            if placing.drag_started {
+                let end_pos = pointer_pos.or_else(|| plot_resp.interact_pointer_pos());
+                let start_screen =
+                    transform.data_to_screen(placing.start.ts_ms, placing.start.price);
+                if let Some(pos) = end_pos.filter(|p| start_screen.distance(*p) >= 10.0) {
+                    let mut end = resolve_anchor(pos, transform, snapped_ring);
+                    if placing.tool == ToolKind::TrendLine && shift_held {
+                        end.price = placing.start.price;
+                    }
+                    let kind = match placing.tool {
+                        ToolKind::TrendLine => DrawingKind::TrendLine {
+                            start: placing.start,
+                            end,
+                            extend_right: false,
+                        },
+                        _ => DrawingKind::Rectangle {
+                            start: placing.start,
+                            end,
+                            show_midline: true,
+                        },
+                    };
+                    let id = drawings.add(symbol, kind, DrawingStyle::default());
+                    state.selected_id = Some(id);
+                    *active_tool = ToolKind::Cursor;
+                    out.drawings_dirty = true;
+                } else {
+                    placing.drag_started = false;
+                    state.placing = Some(placing);
+                }
+            } else {
+                state.placing = Some(placing);
+            }
+        }
+        if state.measuring_active
+            && (*active_tool == ToolKind::Cursor || (touch_ui && *active_tool == ToolKind::Measure))
+        {
             state.measuring_active = false;
         }
         if let Some(drag) = state.dragging.take() {
@@ -1016,6 +1200,232 @@ fn handle_plot_mouse(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_touch_bars(
+    ctx: &egui::Context,
+    plot_rect: Rect,
+    symbol: &str,
+    tf: Timeframe,
+    transform: &ChartTransform,
+    active_tool: &mut ToolKind,
+    drawings: &mut DrawingStore,
+    state: &mut ChartInteractionState,
+    palette: &ThemePalette,
+    out: &mut ChartRenderOutput,
+) {
+    let pill_frame = egui::Frame::none()
+        .fill(palette.panel_bg.linear_multiply(0.95))
+        .stroke(Stroke::new(1.0_f32, palette.border_strong))
+        .rounding(egui::Rounding::same(8.0))
+        .inner_margin(egui::Margin::symmetric(10.0, 5.0));
+
+    if *active_tool != ToolKind::Cursor {
+        let hint = match *active_tool {
+            ToolKind::HorizontalLine => "水平线：点击图表放置",
+            ToolKind::TrendLine => "趋势线：按住拖动或点两点",
+            ToolKind::Rectangle => "矩形：按住拖动或点两点",
+            ToolKind::LongPosition => "做多仓位盒：点击入场位",
+            ToolKind::ShortPosition => "做空仓位盒：点击入场位",
+            ToolKind::Measure => "测距尺：按住拖动测量",
+            ToolKind::Cursor => "",
+        };
+        let top_pos = Pos2::new(
+            (plot_rect.center().x - 130.0).max(plot_rect.left() + 8.0),
+            plot_rect.top() + 8.0,
+        );
+        egui::Area::new(egui::Id::new("touch_tool_hint_bar"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(top_pos)
+            .show(ctx, |ui| {
+                pill_frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(
+                            egui::RichText::new(hint)
+                                .size(11.5)
+                                .color(palette.text_primary),
+                        );
+                        if *active_tool == ToolKind::TrendLine {
+                            let resp = ui.add(
+                                egui::Button::new(egui::RichText::new("水平锁").size(11.0).color(
+                                    if state.horizontal_lock {
+                                        palette.active_text
+                                    } else {
+                                        palette.text_secondary
+                                    },
+                                ))
+                                .fill(if state.horizontal_lock {
+                                    palette.active_fill
+                                } else {
+                                    palette.surface_bg
+                                })
+                                .rounding(egui::Rounding::same(4.0)),
+                            );
+                            if resp.clicked() {
+                                state.horizontal_lock = !state.horizontal_lock;
+                            }
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("退出")
+                                        .size(11.0)
+                                        .color(palette.text_secondary),
+                                )
+                                .fill(palette.surface_bg)
+                                .rounding(egui::Rounding::same(4.0)),
+                            )
+                            .clicked()
+                        {
+                            *active_tool = ToolKind::Cursor;
+                            state.placing = None;
+                            state.measuring_active = false;
+                        }
+                    });
+                });
+            });
+        return;
+    }
+
+    let Some(sel_id) = state.selected_id else {
+        return;
+    };
+    if state.edit_popup_id.is_some() {
+        return;
+    }
+    let Some((cur_color, is_locked)) = drawings
+        .get(sel_id)
+        .filter(|d| d.is_visible_on(symbol, tf))
+        .map(|d| (d.style.color, d.locked))
+    else {
+        return;
+    };
+
+    let bar_pos = Pos2::new(
+        (plot_rect.center().x - 165.0).max(plot_rect.left() + 8.0),
+        (plot_rect.bottom() - 46.0).max(plot_rect.top() + 8.0),
+    );
+    egui::Area::new(egui::Id::new("touch_selected_drawing_bar"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(bar_pos)
+        .show(ctx, |ui| {
+            pill_frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    const PRESETS: [[u8; 4]; 6] = [
+                        [41, 98, 255, 255],
+                        [255, 193, 7, 255],
+                        [8, 153, 129, 255],
+                        [242, 54, 69, 255],
+                        [186, 104, 200, 255],
+                        [209, 212, 220, 255],
+                    ];
+                    for c in PRESETS {
+                        let c32 = Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
+                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                        ui.painter()
+                            .rect_filled(r.shrink(3.0), egui::Rounding::same(4.0), c32);
+                        if cur_color == c {
+                            ui.painter().rect_stroke(
+                                r,
+                                egui::Rounding::same(5.0),
+                                Stroke::new(1.5_f32, palette.text_primary),
+                            );
+                        }
+                        if resp.clicked() && cur_color != c {
+                            drawings.push_undo_snapshot();
+                            if let Some(d) = drawings.get_mut(sel_id) {
+                                d.style.color = c;
+                            }
+                            out.drawings_dirty = true;
+                        }
+                    }
+
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(if is_locked { "解锁" } else { "锁定" })
+                                    .size(11.5)
+                                    .color(if is_locked {
+                                        palette.active_text
+                                    } else {
+                                        palette.text_primary
+                                    }),
+                            )
+                            .fill(if is_locked {
+                                palette.active_fill
+                            } else {
+                                palette.surface_bg
+                            })
+                            .rounding(egui::Rounding::same(4.0)),
+                        )
+                        .clicked()
+                    {
+                        drawings.push_undo_snapshot();
+                        if let Some(d) = drawings.get_mut(sel_id) {
+                            d.locked = !d.locked;
+                        }
+                        out.drawings_dirty = true;
+                    }
+
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("属性")
+                                    .size(11.5)
+                                    .color(palette.text_primary),
+                            )
+                            .fill(palette.surface_bg)
+                            .rounding(egui::Rounding::same(4.0)),
+                        )
+                        .clicked()
+                    {
+                        let center = plot_rect.center();
+                        state.edit_popup_id = Some(sel_id);
+                        state.edit_popup_pos = Pos2::new(center.x - 125.0, plot_rect.top() + 12.0);
+                        state.edit_popup_ts_ms = transform.x_to_time(center.x) as i64;
+                    }
+
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("删除").size(11.5).color(palette.bear),
+                            )
+                            .fill(Color32::from_rgba_unmultiplied(
+                                palette.bear.r(),
+                                palette.bear.g(),
+                                palette.bear.b(),
+                                26,
+                            ))
+                            .rounding(egui::Rounding::same(4.0)),
+                        )
+                        .clicked()
+                    {
+                        if drawings.remove(sel_id) {
+                            out.drawings_dirty = true;
+                        }
+                        state.selected_id = None;
+                    }
+
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("×")
+                                    .size(12.5)
+                                    .color(palette.text_secondary),
+                            )
+                            .fill(palette.surface_bg)
+                            .rounding(egui::Rounding::same(4.0)),
+                        )
+                        .clicked()
+                    {
+                        state.selected_id = None;
+                    }
+                });
+            });
+        });
 }
 
 fn hit_test_topmost(

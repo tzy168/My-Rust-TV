@@ -61,7 +61,14 @@ impl Default for OrderTicketState {
 }
 
 impl OrderTicketState {
-    pub fn prefill_from_box(&mut self, is_long: bool, entry: f64, stop: f64, target: f64, qty: f64) {
+    pub fn prefill_from_box(
+        &mut self,
+        is_long: bool,
+        entry: f64,
+        stop: f64,
+        target: f64,
+        qty: f64,
+    ) {
         self.order_type = OrderType::Limit;
         self.price_text = format_price(entry);
         self.qty_text = format!("{qty:.4}");
@@ -119,7 +126,11 @@ fn balance_row(
     palette: &ThemePalette,
 ) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(11.0).color(palette.text_secondary));
+        ui.label(
+            RichText::new(label)
+                .size(11.0)
+                .color(palette.text_secondary),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(RichText::new(val).monospace().size(11.5).color(color));
         });
@@ -143,10 +154,16 @@ pub fn render_order_ticket(
         .fill(palette.panel_bg)
         .inner_margin(Margin::symmetric(12.0, 10.0));
 
+    let ticket_w = if cfg!(target_os = "android") {
+        236.0_f32.min((ctx.screen_rect().width() * 0.36).max(204.0))
+    } else {
+        256.0
+    };
+
     egui::SidePanel::right("order_ticket")
         .frame(frame)
         .resizable(false)
-        .exact_width(256.0)
+        .exact_width(ticket_w)
         .show_separator_line(false)
         .show(ctx, |ui| {
             let rect = ui.max_rect();
@@ -158,333 +175,354 @@ pub fn render_order_ticket(
                 Stroke::new(1.0_f32, palette.border),
             );
 
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(symbol)
-                        .size(13.5)
-                        .strong()
-                        .color(palette.text_primary),
-                );
-                ui.label(
-                    RichText::new("永续")
-                        .size(10.5)
-                        .color(palette.text_muted),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let mode_txt = if hedge_mode { "双向持仓" } else { "单向持仓" };
-                    ui.label(RichText::new(mode_txt).size(10.5).color(palette.text_muted));
-                });
-            });
-
-            if *trade_status != TradeConnectionStatus::Synced {
-                ui.add_space(8.0);
-                Frame::none()
-                    .fill(palette.surface_bg)
-                    .stroke(Stroke::new(1.0_f32, palette.border))
-                    .rounding(Rounding::same(6.0))
-                    .inner_margin(Margin::same(8.0))
-                    .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("order_ticket_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("尚未连接 Binance 实盘账户")
+                            RichText::new(symbol)
+                                .size(13.5)
+                                .strong()
+                                .color(palette.text_primary),
+                        );
+                        ui.label(RichText::new("永续").size(10.5).color(palette.text_muted));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let mode_txt = if hedge_mode {
+                                "双向持仓"
+                            } else {
+                                "单向持仓"
+                            };
+                            ui.label(RichText::new(mode_txt).size(10.5).color(palette.text_muted));
+                        });
+                    });
+
+                    if *trade_status != TradeConnectionStatus::Synced {
+                        ui.add_space(8.0);
+                        Frame::none()
+                            .fill(palette.surface_bg)
+                            .stroke(Stroke::new(1.0_f32, palette.border))
+                            .rounding(Rounding::same(6.0))
+                            .inner_margin(Margin::same(8.0))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("尚未连接 Binance 实盘账户")
+                                        .size(11.5)
+                                        .color(palette.text_secondary),
+                                );
+                                ui.add_space(6.0);
+                                if accent_button(
+                                    ui,
+                                    "去设置 API 密钥",
+                                    ui.available_width(),
+                                    26.0,
+                                    palette,
+                                )
+                                .clicked()
+                                {
+                                    action = Some(TicketAction::OpenApiModal);
+                                }
+                            });
+                    }
+
+                    if let Some(usdt) = balances.iter().find(|b| b.asset == "USDT") {
+                        ui.add_space(8.0);
+                        Frame::none()
+                            .fill(palette.surface_bg)
+                            .rounding(Rounding::same(4.0))
+                            .inner_margin(Margin::symmetric(8.0, 6.0))
+                            .show(ui, |ui| {
+                                balance_row(
+                                    ui,
+                                    "可用余额",
+                                    format!("{:.2} USDT", usdt.available_balance),
+                                    palette.text_primary,
+                                    palette,
+                                );
+                                let pnl_c = if usdt.unrealized_pnl >= 0.0 {
+                                    palette.bull
+                                } else {
+                                    palette.bear
+                                };
+                                balance_row(
+                                    ui,
+                                    "未实现盈亏",
+                                    format!("{:+.2} USDT", usdt.unrealized_pnl),
+                                    pnl_c,
+                                    palette,
+                                );
+                            });
+                    }
+
+                    // Segmented leverage row
+                    let active_lev = positions
+                        .iter()
+                        .find(|p| p.symbol.eq_ignore_ascii_case(symbol))
+                        .map(|p| p.leverage)
+                        .or(ticket.selected_leverage);
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("杠杆")
                                 .size(11.5)
                                 .color(palette.text_secondary),
                         );
-                        ui.add_space(6.0);
-                        if accent_button(ui, "去设置 API 密钥", ui.available_width(), 26.0, palette)
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            for (lev, label) in
+                                [(50u32, "50x"), (20, "20x"), (10, "10x"), (5, "5x")]
+                            {
+                                let selected = active_lev == Some(lev);
+                                let resp = ui.add_sized(
+                                    Vec2::new(40.0, 22.0),
+                                    egui::Button::new(
+                                        RichText::new(label).size(11.0).monospace().color(
+                                            if selected {
+                                                palette.active_text
+                                            } else {
+                                                palette.text_primary
+                                            },
+                                        ),
+                                    )
+                                    .fill(if selected {
+                                        palette.active_fill
+                                    } else {
+                                        palette.surface_bg
+                                    })
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        if selected {
+                                            palette.accent
+                                        } else {
+                                            palette.border
+                                        },
+                                    ))
+                                    .rounding(Rounding::same(3.0)),
+                                );
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() {
+                                    ticket.selected_leverage = Some(lev);
+                                    action = Some(TicketAction::SetLeverage(lev));
+                                }
+                            }
+                        });
+                    });
+
+                    // Underline tabs for Limit / Market
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if underline_tab(ui, "限价", ticket.order_type == OrderType::Limit, palette)
                             .clicked()
                         {
-                            action = Some(TicketAction::OpenApiModal);
+                            ticket.order_type = OrderType::Limit;
+                        }
+                        if underline_tab(
+                            ui,
+                            "市价",
+                            ticket.order_type == OrderType::Market,
+                            palette,
+                        )
+                        .clicked()
+                        {
+                            ticket.order_type = OrderType::Market;
                         }
                     });
-            }
+                    let tab_line_y = ui.cursor().top() - 2.0;
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(rect.left(), tab_line_y),
+                            Pos2::new(rect.right(), tab_line_y),
+                        ],
+                        Stroke::new(1.0_f32, palette.border),
+                    );
+                    ui.add_space(8.0);
 
-            if let Some(usdt) = balances.iter().find(|b| b.asset == "USDT") {
-                ui.add_space(8.0);
-                Frame::none()
-                    .fill(palette.surface_bg)
-                    .rounding(Rounding::same(4.0))
-                    .inner_margin(Margin::symmetric(8.0, 6.0))
-                    .show(ui, |ui| {
-                        balance_row(
+                    if ticket.order_type == OrderType::Limit {
+                        let (_, fill_last) = tv_inline_number_field(
                             ui,
-                            "可用余额",
-                            format!("{:.2} USDT", usdt.available_balance),
-                            palette.text_primary,
+                            "ticket_price_field",
+                            "价格",
+                            &mut ticket.price_text,
+                            "输入委托价",
+                            last_price.map(|_| "现价"),
                             palette,
                         );
-                        let pnl_c = if usdt.unrealized_pnl >= 0.0 {
-                            palette.bull
+                        if fill_last {
+                            if let Some(lp) = last_price {
+                                ticket.price_text = format_price(lp);
+                            }
+                        }
+                        ui.add_space(6.0);
+                    }
+
+                    tv_inline_number_field(
+                        ui,
+                        "ticket_qty_field",
+                        "数量",
+                        &mut ticket.qty_text,
+                        "0.01",
+                        None,
+                        palette,
+                    );
+
+                    let parsed_qty = parse_pos_f64(&ticket.qty_text);
+                    let parsed_price = if ticket.order_type == OrderType::Limit {
+                        parse_pos_f64(&ticket.price_text)
+                    } else {
+                        last_price
+                    };
+                    ui.add_space(2.0);
+                    if let (Some(q), Some(p)) = (parsed_qty, parsed_price) {
+                        balance_row(
+                            ui,
+                            "预计价值",
+                            format!("{:.2} USDT", q * p),
+                            palette.text_secondary,
+                            palette,
+                        );
+                    }
+
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(if ticket.order_type == OrderType::Market {
+                            "止盈 / 止损（可选）"
                         } else {
-                            palette.bear
-                        };
-                        balance_row(
-                            ui,
-                            "未实现盈亏",
-                            format!("{:+.2} USDT", usdt.unrealized_pnl),
-                            pnl_c,
-                            palette,
-                        );
-                    });
-            }
+                            "止盈 / 止损（仅立即成交时自动附挂）"
+                        })
+                        .size(11.0)
+                        .color(palette.text_muted),
+                    );
+                    ui.add_space(3.0);
+                    tv_inline_number_field(
+                        ui,
+                        "ticket_tp_field",
+                        "止盈 TP",
+                        &mut ticket.tp_text,
+                        "留空不挂",
+                        None,
+                        palette,
+                    );
+                    ui.add_space(5.0);
+                    tv_inline_number_field(
+                        ui,
+                        "ticket_sl_field",
+                        "止损 SL",
+                        &mut ticket.sl_text,
+                        "留空不挂",
+                        None,
+                        palette,
+                    );
 
-            // Segmented leverage row
-            let active_lev = positions
-                .iter()
-                .find(|p| p.symbol.eq_ignore_ascii_case(symbol))
-                .map(|p| p.leverage)
-                .or(ticket.selected_leverage);
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("杠杆").size(11.5).color(palette.text_secondary));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    for (lev, label) in [(50u32, "50x"), (20, "20x"), (10, "10x"), (5, "5x")] {
-                        let selected = active_lev == Some(lev);
-                        let resp = ui.add_sized(
-                            Vec2::new(40.0, 22.0),
-                            egui::Button::new(
-                                RichText::new(label)
-                                    .size(11.0)
-                                    .monospace()
-                                    .color(if selected {
-                                        palette.active_text
-                                    } else {
-                                        palette.text_primary
-                                    }),
-                            )
-                            .fill(if selected {
-                                palette.active_fill
-                            } else {
-                                palette.surface_bg
-                            })
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                if selected {
-                                    palette.accent
-                                } else {
-                                    palette.border
-                                },
-                            ))
-                            .rounding(Rounding::same(3.0)),
+                    ui.add_space(8.0);
+                    if hedge_mode {
+                        ui.checkbox(
+                            &mut ticket.hedge_close,
+                            RichText::new("平仓模式（买=平空 / 卖=平多）")
+                                .size(11.5)
+                                .color(palette.text_secondary),
                         );
-                        if resp.hovered() {
+                    } else {
+                        ui.checkbox(
+                            &mut ticket.reduce_only,
+                            RichText::new("只减仓 (Reduce Only)")
+                                .size(11.5)
+                                .color(palette.text_secondary),
+                        );
+                    }
+
+                    if let Some(is_long) = ticket.box_hint_side {
+                        ui.add_space(6.0);
+                        let (hint_txt, hint_col) = if is_long {
+                            ("已按「做多」仓位盒预填参数", palette.bull)
+                        } else {
+                            ("已按「做空」仓位盒预填参数", palette.bear)
+                        };
+                        ui.label(RichText::new(hint_txt).size(11.0).color(hint_col));
+                    }
+
+                    ui.add_space(12.0);
+                    let can_submit = parsed_qty.is_some() && parsed_price.is_some();
+                    let btn_w = (ui.available_width() - 6.0) * 0.5;
+                    let (buy_label, sell_label) = if hedge_mode && ticket.hedge_close {
+                        ("买入平空", "卖出平多")
+                    } else {
+                        ("买入 / 做多", "卖出 / 做空")
+                    };
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let buy_btn = ui.add_enabled(
+                            can_submit,
+                            egui::Button::new(
+                                RichText::new(buy_label)
+                                    .size(12.5)
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(palette.bull)
+                            .stroke(if ticket.box_hint_side == Some(true) {
+                                Stroke::new(2.0_f32, Color32::WHITE)
+                            } else {
+                                Stroke::NONE
+                            })
+                            .rounding(Rounding::same(4.0))
+                            .min_size(Vec2::new(btn_w, 36.0)),
+                        );
+                        let sell_btn = ui.add_enabled(
+                            can_submit,
+                            egui::Button::new(
+                                RichText::new(sell_label)
+                                    .size(12.5)
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(palette.bear)
+                            .stroke(if ticket.box_hint_side == Some(false) {
+                                Stroke::new(2.0_f32, Color32::WHITE)
+                            } else {
+                                Stroke::NONE
+                            })
+                            .rounding(Rounding::same(4.0))
+                            .min_size(Vec2::new(btn_w, 36.0)),
+                        );
+                        if buy_btn.hovered() || sell_btn.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
-                        if resp.clicked() {
-                            ticket.selected_leverage = Some(lev);
-                            action = Some(TicketAction::SetLeverage(lev));
-                        }
-                    }
-                });
-            });
-
-            // Underline tabs for Limit / Market
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if underline_tab(ui, "限价", ticket.order_type == OrderType::Limit, palette)
-                    .clicked()
-                {
-                    ticket.order_type = OrderType::Limit;
-                }
-                if underline_tab(ui, "市价", ticket.order_type == OrderType::Market, palette)
-                    .clicked()
-                {
-                    ticket.order_type = OrderType::Market;
-                }
-            });
-            let tab_line_y = ui.cursor().top() - 2.0;
-            ui.painter().line_segment(
-                [
-                    Pos2::new(rect.left(), tab_line_y),
-                    Pos2::new(rect.right(), tab_line_y),
-                ],
-                Stroke::new(1.0_f32, palette.border),
-            );
-            ui.add_space(8.0);
-
-            if ticket.order_type == OrderType::Limit {
-                let (_, fill_last) = tv_inline_number_field(
-                    ui,
-                    "ticket_price_field",
-                    "价格",
-                    &mut ticket.price_text,
-                    "输入委托价",
-                    last_price.map(|_| "现价"),
-                    palette,
-                );
-                if fill_last {
-                    if let Some(lp) = last_price {
-                        ticket.price_text = format_price(lp);
-                    }
-                }
-                ui.add_space(6.0);
-            }
-
-            tv_inline_number_field(
-                ui,
-                "ticket_qty_field",
-                "数量",
-                &mut ticket.qty_text,
-                "0.01",
-                None,
-                palette,
-            );
-
-            let parsed_qty = parse_pos_f64(&ticket.qty_text);
-            let parsed_price = if ticket.order_type == OrderType::Limit {
-                parse_pos_f64(&ticket.price_text)
-            } else {
-                last_price
-            };
-            ui.add_space(2.0);
-            if let (Some(q), Some(p)) = (parsed_qty, parsed_price) {
-                balance_row(
-                    ui,
-                    "预计价值",
-                    format!("{:.2} USDT", q * p),
-                    palette.text_secondary,
-                    palette,
-                );
-            }
-
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(if ticket.order_type == OrderType::Market {
-                    "止盈 / 止损（可选）"
-                } else {
-                    "止盈 / 止损（仅立即成交时自动附挂）"
-                })
-                .size(11.0)
-                .color(palette.text_muted),
-            );
-            ui.add_space(3.0);
-            tv_inline_number_field(
-                ui,
-                "ticket_tp_field",
-                "止盈 TP",
-                &mut ticket.tp_text,
-                "留空不挂",
-                None,
-                palette,
-            );
-            ui.add_space(5.0);
-            tv_inline_number_field(
-                ui,
-                "ticket_sl_field",
-                "止损 SL",
-                &mut ticket.sl_text,
-                "留空不挂",
-                None,
-                palette,
-            );
-
-            ui.add_space(8.0);
-            if hedge_mode {
-                ui.checkbox(
-                    &mut ticket.hedge_close,
-                    RichText::new("平仓模式（买=平空 / 卖=平多）")
-                        .size(11.5)
-                        .color(palette.text_secondary),
-                );
-            } else {
-                ui.checkbox(
-                    &mut ticket.reduce_only,
-                    RichText::new("只减仓 (Reduce Only)")
-                        .size(11.5)
-                        .color(palette.text_secondary),
-                );
-            }
-
-            if let Some(is_long) = ticket.box_hint_side {
-                ui.add_space(6.0);
-                let (hint_txt, hint_col) = if is_long {
-                    ("已按「做多」仓位盒预填参数", palette.bull)
-                } else {
-                    ("已按「做空」仓位盒预填参数", palette.bear)
-                };
-                ui.label(RichText::new(hint_txt).size(11.0).color(hint_col));
-            }
-
-            ui.add_space(12.0);
-            let can_submit = parsed_qty.is_some() && parsed_price.is_some();
-            let btn_w = (ui.available_width() - 6.0) * 0.5;
-            let (buy_label, sell_label) = if hedge_mode && ticket.hedge_close {
-                ("买入平空", "卖出平多")
-            } else {
-                ("买入 / 做多", "卖出 / 做空")
-            };
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let buy_btn = ui.add_enabled(
-                    can_submit,
-                    egui::Button::new(
-                        RichText::new(buy_label)
-                            .size(12.5)
-                            .color(Color32::WHITE)
-                            .strong(),
-                    )
-                    .fill(palette.bull)
-                    .stroke(if ticket.box_hint_side == Some(true) {
-                        Stroke::new(2.0_f32, Color32::WHITE)
-                    } else {
-                        Stroke::NONE
-                    })
-                    .rounding(Rounding::same(4.0))
-                    .min_size(Vec2::new(btn_w, 36.0)),
-                );
-                let sell_btn = ui.add_enabled(
-                    can_submit,
-                    egui::Button::new(
-                        RichText::new(sell_label)
-                            .size(12.5)
-                            .color(Color32::WHITE)
-                            .strong(),
-                    )
-                    .fill(palette.bear)
-                    .stroke(if ticket.box_hint_side == Some(false) {
-                        Stroke::new(2.0_f32, Color32::WHITE)
-                    } else {
-                        Stroke::NONE
-                    })
-                    .rounding(Rounding::same(4.0))
-                    .min_size(Vec2::new(btn_w, 36.0)),
-                );
-                if buy_btn.hovered() || sell_btn.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                let chosen = if buy_btn.clicked() {
-                    Some(OrderSide::Buy)
-                } else if sell_btn.clicked() {
-                    Some(OrderSide::Sell)
-                } else {
-                    None
-                };
-                if let (Some(side), Some(qty)) = (chosen, parsed_qty) {
-                    let is_hedge_close = hedge_mode && ticket.hedge_close;
-                    let req = PlaceOrderRequest {
-                        symbol: symbol.to_uppercase(),
-                        side,
-                        order_type: ticket.order_type,
-                        qty,
-                        price: (ticket.order_type == OrderType::Limit)
-                            .then_some(parsed_price)
-                            .flatten(),
-                        stop_loss: parse_pos_f64(&ticket.sl_text),
-                        take_profit: parse_pos_f64(&ticket.tp_text),
-                        reduce_only: if hedge_mode {
-                            is_hedge_close
+                        let chosen = if buy_btn.clicked() {
+                            Some(OrderSide::Buy)
+                        } else if sell_btn.clicked() {
+                            Some(OrderSide::Sell)
                         } else {
-                            ticket.reduce_only
-                        },
-                        position_side_override: is_hedge_close
-                            .then(|| side.opposite().hedge_position_side().to_string()),
-                    };
-                    let ref_p = parsed_price.or(last_price).unwrap_or(0.0);
-                    ticket.box_hint_side = None;
-                    action = Some(TicketAction::Submit(req, ref_p));
-                }
-            });
+                            None
+                        };
+                        if let (Some(side), Some(qty)) = (chosen, parsed_qty) {
+                            let is_hedge_close = hedge_mode && ticket.hedge_close;
+                            let req = PlaceOrderRequest {
+                                symbol: symbol.to_uppercase(),
+                                side,
+                                order_type: ticket.order_type,
+                                qty,
+                                price: (ticket.order_type == OrderType::Limit)
+                                    .then_some(parsed_price)
+                                    .flatten(),
+                                stop_loss: parse_pos_f64(&ticket.sl_text),
+                                take_profit: parse_pos_f64(&ticket.tp_text),
+                                reduce_only: if hedge_mode {
+                                    is_hedge_close
+                                } else {
+                                    ticket.reduce_only
+                                },
+                                position_side_override: is_hedge_close
+                                    .then(|| side.opposite().hedge_position_side().to_string()),
+                            };
+                            let ref_p = parsed_price.or(last_price).unwrap_or(0.0);
+                            ticket.box_hint_side = None;
+                            action = Some(TicketAction::Submit(req, ref_p));
+                        }
+                    });
+                });
         });
 
     action
@@ -502,9 +540,10 @@ pub fn render_positions_orders_drawer(
         .fill(palette.panel_bg)
         .inner_margin(Margin::symmetric(12.0, 6.0));
 
+    let drawer_h = 152.0_f32.min((ctx.screen_rect().height() * 0.36).max(108.0));
     egui::TopBottomPanel::bottom("positions_drawer")
         .frame(frame)
-        .exact_height(152.0)
+        .exact_height(drawer_h)
         .show_separator_line(false)
         .show(ctx, |ui| {
             let rect = ui.max_rect();
@@ -703,6 +742,8 @@ pub fn render_api_settings_content(
                 egui::Label::new(
                     RichText::new(if cfg!(target_os = "macos") {
                         "密钥仅加密保存于 macOS 钥匙串，不写入明文 JSON。币安后台请仅勾选「读取 / 合约交易」，严禁开启提现权限。"
+                    } else if cfg!(target_os = "android") {
+                        "密钥经本地认证加密保存于 Android 应用私有沙盒，不写入明文 JSON。币安后台请仅勾选「读取 / 合约交易」，严禁开启提现权限。"
                     } else {
                         "密钥仅加密保存于 Windows 凭据管理器，不写入明文 JSON。币安后台请仅勾选「读取 / 合约交易」，严禁开启提现权限。"
                     })
@@ -714,7 +755,11 @@ pub fn render_api_settings_content(
         });
 
     ui.add_space(12.0);
-    ui.label(RichText::new("API Key").size(11.5).color(palette.text_secondary));
+    ui.label(
+        RichText::new("API Key")
+            .size(11.5)
+            .color(palette.text_secondary),
+    );
     ui.add_space(2.0);
     tv_input_field(
         ui,
@@ -727,7 +772,11 @@ pub fn render_api_settings_content(
     );
     ui.add_space(10.0);
 
-    ui.label(RichText::new("API Secret").size(11.5).color(palette.text_secondary));
+    ui.label(
+        RichText::new("API Secret")
+            .size(11.5)
+            .color(palette.text_secondary),
+    );
     ui.add_space(2.0);
     let secret_hint = if modal.has_saved_secret {
         "已保存在本地凭据中（留空则沿用原 Secret）"
@@ -747,7 +796,12 @@ pub fn render_api_settings_content(
     ui.add_space(14.0);
     ui.separator();
     ui.add_space(10.0);
-    ui.label(RichText::new("风控参数").size(12.0).strong().color(palette.text_primary));
+    ui.label(
+        RichText::new("风控参数")
+            .size(12.0)
+            .strong()
+            .color(palette.text_primary),
+    );
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.label(
@@ -803,9 +857,7 @@ pub fn render_api_settings_content(
             .inner_margin(Margin::symmetric(10.0, 7.0))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.add(
-                    egui::Label::new(RichText::new(err).size(11.5).color(palette.bear)).wrap(),
-                );
+                ui.add(egui::Label::new(RichText::new(err).size(11.5).color(palette.bear)).wrap());
             });
     }
 
@@ -856,15 +908,34 @@ pub fn render_confirm_modal(
                                 ui.end_row();
                             };
                             row(ui, "合约", req.symbol.clone(), palette.text_primary);
-                            let sc = if req.side == OrderSide::Buy { palette.bull } else { palette.bear };
-                            row(ui, "方向", format!("{} ({})", req.side.cn(), req.order_type.as_str()), sc);
+                            let sc = if req.side == OrderSide::Buy {
+                                palette.bull
+                            } else {
+                                palette.bear
+                            };
+                            row(
+                                ui,
+                                "方向",
+                                format!("{} ({})", req.side.cn(), req.order_type.as_str()),
+                                sc,
+                            );
                             row(ui, "数量", format!("{:.6}", req.qty), palette.text_primary);
                             if let Some(p) = req.price {
                                 row(ui, "委托价", format_price(p), palette.text_primary);
                             } else {
-                                row(ui, "参考市价", format_price(*ref_price), palette.text_primary);
+                                row(
+                                    ui,
+                                    "参考市价",
+                                    format_price(*ref_price),
+                                    palette.text_primary,
+                                );
                             }
-                            row(ui, "预计名义价值", format!("{:.2} USDT", req.qty * ref_price), palette.text_primary);
+                            row(
+                                ui,
+                                "预计名义价值",
+                                format!("{:.2} USDT", req.qty * ref_price),
+                                palette.text_primary,
+                            );
                             if let Some(tp) = req.take_profit {
                                 row(ui, "附带止盈 TP", format_price(tp), palette.bull);
                             }
