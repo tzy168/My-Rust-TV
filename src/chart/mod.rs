@@ -1,8 +1,10 @@
+mod ema;
 mod fvg;
 mod popup;
 mod render;
 
-pub use fvg::{FvgConfig, FvgMitigationMode};
+pub use ema::{EmaConfig, EmaLine, MAX_EMA_LINES};
+pub use fvg::{FvgConfig, FvgMitigationMode, FvgThresholdMode};
 
 use crate::drawing::{
     snap_to_ohlc, Anchor, Drawing, DrawingKind, DrawingStore, DrawingStyle, HitPart, ToolKind,
@@ -15,6 +17,7 @@ use chrono::Local;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use std::time::Duration;
 
+use ema::{draw_ema_hud, draw_ema_lines};
 use fvg::draw_fvg_zones;
 use popup::render_drawing_popup;
 use render::{
@@ -112,6 +115,7 @@ pub fn render_chart(
     default_risk_usdt: f64,
     candle_style: CandleStyle,
     fvg_config: &FvgConfig,
+    ema_config: &EmaConfig,
     palette: &ThemePalette,
     status: &ConnectionStatus,
     server_time_offset_ms: i64,
@@ -448,7 +452,7 @@ pub fn render_chart(
         palette.watermark,
     );
 
-    if candles.is_empty() {
+    let ema_series = if candles.is_empty() {
         let msg = match status {
             ConnectionStatus::Connecting => format!("正在加载 {symbol} 永续合约行情..."),
             ConnectionStatus::Error(_) => {
@@ -463,6 +467,7 @@ pub fn render_chart(
             FontId::proportional(13.0),
             palette.text_muted,
         );
+        Vec::new()
     } else {
         draw_fvg_zones(
             &plot_painter,
@@ -482,7 +487,8 @@ pub fn render_chart(
             candle_style,
             palette,
         );
-    }
+        draw_ema_lines(&plot_painter, candles, &transform, ema_config)
+    };
 
     // Live price dashed line + right-axis badge + countdown
     if let Some(last) = candles.last() {
@@ -665,7 +671,15 @@ pub fn render_chart(
         }
     }
 
-    draw_ohlc_hud(&plot_painter, plot_rect, symbol, tf, hud_candle, palette);
+    let hud_rect = draw_ohlc_hud(&plot_painter, plot_rect, symbol, tf, hud_candle, palette);
+    draw_ema_hud(
+        &plot_painter,
+        Pos2::new(hud_rect.left(), hud_rect.bottom() + 4.0),
+        candles,
+        hud_candle,
+        &ema_series,
+        palette,
+    );
 
     let border_stroke = Stroke::new(1.0_f32, palette.border);
     painter.line_segment(

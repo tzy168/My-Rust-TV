@@ -1,4 +1,4 @@
-use crate::chart::FvgConfig;
+use crate::chart::{EmaConfig, FvgConfig};
 use crate::theme::{CandleStyle, ThemeMode};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -145,6 +145,7 @@ pub struct AppConfig {
     pub confirm_orders: bool,
     pub max_order_notional_usdt: f64,
     pub fvg: FvgConfig,
+    pub ema: EmaConfig,
 }
 
 impl Default for AppConfig {
@@ -167,6 +168,7 @@ impl Default for AppConfig {
             confirm_orders: true,
             max_order_notional_usdt: 10_000.0,
             fvg: FvgConfig::default(),
+            ema: EmaConfig::default(),
         }
     }
 }
@@ -398,6 +400,9 @@ mod tests {
         assert_eq!(cfg.watchlist, vec!["BTCUSDT", "ETHUSDT"]);
         assert_eq!(cfg.theme, ThemeMode::Dark);
         assert_eq!(cfg.candle_style, CandleStyle::Solid);
+        assert!(!cfg.ema.enabled);
+        assert_eq!(cfg.ema.lines.len(), 1);
+        assert_eq!(cfg.ema.lines[0].period, 20);
 
         let updated = AppConfig {
             theme: ThemeMode::Light,

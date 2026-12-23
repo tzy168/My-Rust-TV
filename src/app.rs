@@ -1,5 +1,8 @@
 use crate::binance::BinanceFeed;
-use crate::chart::{render_chart, ChartInteractionState, ChartTradeAction, FvgMitigationMode};
+use crate::chart::{
+    render_chart, ChartInteractionState, ChartTradeAction, EmaLine, FvgMitigationMode,
+    FvgThresholdMode, MAX_EMA_LINES,
+};
 use crate::drawing::{DrawingStore, ToolKind};
 use crate::model::{
     app_data_dir, load_json, merge_older_candles, merge_recent_candles, save_json, upsert_candle,
@@ -112,6 +115,9 @@ impl MyRustTvApp {
         let mut config: AppConfig = load_json(&config_path).unwrap_or_default();
         if config.watchlist.is_empty() {
             config.watchlist = vec!["BTCUSDT".to_string(), "ETHUSDT".to_string()];
+        }
+        if config.ema.lines.is_empty() {
+            config.ema.lines.push(EmaLine::default());
         }
         let drawings = DrawingStore::load(&drawings_path);
         let symbol_input = config.symbol.clone();
@@ -599,7 +605,7 @@ impl MyRustTvApp {
                         &fresp,
                         egui::PopupCloseBehavior::CloseOnClickOutside,
                         |ui| {
-                            ui.set_min_width(176.0);
+                            ui.set_min_width(196.0);
                             let mut changed = false;
                             changed |= ui
                                 .checkbox(&mut self.config.fvg.enabled, "启用 FVG 识别")
@@ -634,6 +640,190 @@ impl MyRustTvApp {
                                     }
                                 }
                             });
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new("最小缺口过滤 (ATR)")
+                                    .size(11.0)
+                                    .color(palette.text_secondary),
+                            );
+                            ui.horizontal(|ui| {
+                                for (mode, label) in [
+                                    (FvgThresholdMode::Off, "关闭"),
+                                    (FvgThresholdMode::Low, "低"),
+                                    (FvgThresholdMode::Medium, "中"),
+                                    (FvgThresholdMode::High, "高"),
+                                ] {
+                                    if ui
+                                        .selectable_label(self.config.fvg.threshold == mode, label)
+                                        .clicked()
+                                        && self.config.fvg.threshold != mode
+                                    {
+                                        self.config.fvg.threshold = mode;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new("最大显示数量")
+                                    .size(11.0)
+                                    .color(palette.text_secondary),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("FVG")
+                                        .size(11.0)
+                                        .color(palette.text_secondary),
+                                );
+                                changed |= ui
+                                    .add_sized(
+                                        Vec2::new(42.0, 22.0),
+                                        egui::DragValue::new(&mut self.config.fvg.max_fvg)
+                                            .range(1..=30)
+                                            .speed(0.2),
+                                    )
+                                    .changed();
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("IFVG")
+                                        .size(11.0)
+                                        .color(palette.text_secondary),
+                                );
+                                changed |= ui
+                                    .add_sized(
+                                        Vec2::new(42.0, 22.0),
+                                        egui::DragValue::new(&mut self.config.fvg.max_ifvg)
+                                            .range(1..=30)
+                                            .speed(0.2),
+                                    )
+                                    .changed();
+                            });
+                            if changed {
+                                self.save_config();
+                            }
+                        },
+                    );
+
+                    // EMA indicator toggle & options menu
+                    if pill_button(ui, "EMA", self.config.ema.enabled, palette)
+                        .on_hover_text("开启 / 关闭 EMA 均线指标")
+                        .clicked()
+                    {
+                        self.config.ema.enabled = !self.config.ema.enabled;
+                        self.save_config();
+                    }
+                    let (erect, eresp) =
+                        ui.allocate_exact_size(Vec2::new(20.0, 26.0), Sense::click());
+                    if ui.is_rect_visible(erect) {
+                        if eresp.hovered() {
+                            ui.painter()
+                                .rect_filled(erect, Rounding::same(4.0), palette.hover_bg);
+                        }
+                        draw_chevron_down(
+                            ui.painter(),
+                            Rect::from_center_size(erect.center(), Vec2::splat(12.0)),
+                            if self.config.ema.enabled {
+                                palette.active_text
+                            } else if eresp.hovered() {
+                                palette.text_primary
+                            } else {
+                                palette.text_secondary
+                            },
+                        );
+                    }
+                    if eresp.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let ema_menu_id = ui.make_persistent_id("ema_options_menu");
+                    let eresp = eresp.on_hover_text("EMA 参数设置");
+                    if eresp.clicked() {
+                        ui.memory_mut(|m| m.toggle_popup(ema_menu_id));
+                    }
+                    egui::popup_below_widget(
+                        ui,
+                        ema_menu_id,
+                        &eresp,
+                        egui::PopupCloseBehavior::CloseOnClickOutside,
+                        |ui| {
+                            ui.set_min_width(196.0);
+                            let mut changed = false;
+                            changed |= ui
+                                .checkbox(&mut self.config.ema.enabled, "启用 EMA 均线")
+                                .changed();
+                            ui.separator();
+
+                            let can_remove = self.config.ema.lines.len() > 1;
+                            let mut remove_idx = None;
+                            for (idx, line) in self.config.ema.lines.iter_mut().enumerate() {
+                                ui.horizontal(|ui| {
+                                    changed |= ui.checkbox(&mut line.enabled, "").changed();
+                                    let (crect, cresp) = ui.allocate_exact_size(
+                                        Vec2::splat(14.0),
+                                        Sense::click(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        crect,
+                                        Rounding::same(3.0),
+                                        line.color32(),
+                                    );
+                                    if cresp.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if cresp.on_hover_text("点击切换颜色").clicked() {
+                                        line.cycle_color();
+                                        changed = true;
+                                    }
+                                    ui.label(
+                                        RichText::new("EMA")
+                                            .size(11.5)
+                                            .color(palette.text_secondary),
+                                    );
+                                    if ui
+                                        .add_sized(
+                                            Vec2::new(56.0, 22.0),
+                                            egui::DragValue::new(&mut line.period)
+                                                .range(1..=1000)
+                                                .speed(1.0),
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                    if can_remove {
+                                        let (drect, dresp) = ui.allocate_exact_size(
+                                            Vec2::splat(18.0),
+                                            Sense::click(),
+                                        );
+                                        if dresp.hovered() {
+                                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        draw_close_icon(
+                                            ui.painter(),
+                                            drect.shrink(4.0),
+                                            if dresp.hovered() {
+                                                palette.bear
+                                            } else {
+                                                palette.text_muted
+                                            },
+                                        );
+                                        if dresp.on_hover_text("删除").clicked() {
+                                            remove_idx = Some(idx);
+                                        }
+                                    }
+                                });
+                            }
+                            if let Some(idx) = remove_idx {
+                                self.config.ema.lines.remove(idx);
+                                changed = true;
+                            }
+                            if self.config.ema.lines.len() < MAX_EMA_LINES {
+                                ui.separator();
+                                if ui.button("+ 添加 EMA").clicked() {
+                                    self.config.ema.add_line();
+                                    self.config.ema.enabled = true;
+                                    changed = true;
+                                }
+                            }
                             if changed {
                                 self.save_config();
                             }
@@ -2142,6 +2332,7 @@ impl eframe::App for MyRustTvApp {
                     self.config.default_risk_usdt,
                     self.config.candle_style,
                     &self.config.fvg,
+                    &self.config.ema,
                     &palette,
                     &self.status,
                     self.feed.server_time_offset_ms(),

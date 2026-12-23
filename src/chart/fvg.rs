@@ -5,11 +5,33 @@ use crate::transform::ChartTransform;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Stroke};
 use serde::{Deserialize, Serialize};
 
+const ATR_PERIOD: usize = 14;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum FvgMitigationMode {
     #[default]
     Wick,
     Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FvgThresholdMode {
+    Off,
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+impl FvgThresholdMode {
+    pub fn atr_multiplier(self) -> f64 {
+        match self {
+            Self::Off => 0.0,
+            Self::Low => 0.15,
+            Self::Medium => 0.30,
+            Self::High => 0.50,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -19,6 +41,9 @@ pub struct FvgConfig {
     pub show_ifvg: bool,
     pub show_filled: bool,
     pub mitigation_mode: FvgMitigationMode,
+    pub threshold: FvgThresholdMode,
+    pub max_fvg: usize,
+    pub max_ifvg: usize,
 }
 
 impl Default for FvgConfig {
@@ -26,8 +51,11 @@ impl Default for FvgConfig {
         Self {
             enabled: false,
             show_ifvg: true,
-            show_filled: true,
+            show_filled: false,
             mitigation_mode: FvgMitigationMode::Wick,
+            threshold: FvgThresholdMode::Medium,
+            max_fvg: 5,
+            max_ifvg: 3,
         }
     }
 }
@@ -61,6 +89,8 @@ pub fn detect_fvgs(candles: &[Candle], config: &FvgConfig) -> Vec<FvgZone> {
 
     let last_time = candles.last().unwrap().open_time;
     let use_wick = config.mitigation_mode == FvgMitigationMode::Wick;
+    let atr_mult = config.threshold.atr_multiplier();
+    let mut atr = 0.0_f64;
 
     let mut zones: Vec<FvgZone> = Vec::new();
     // 尚未完全回补的 FVG 索引
@@ -72,6 +102,23 @@ pub fn detect_fvgs(candles: &[Candle], config: &FvgConfig) -> Vec<FvgZone> {
 
     for i in 0..candles.len() {
         let c = candles[i];
+
+        // 递推 Wilder ATR(14)，用于过滤震荡微缝缺口
+        let tr = if i == 0 {
+            c.high - c.low
+        } else {
+            let prev_close = candles[i - 1].close;
+            (c.high - c.low)
+                .max((c.high - prev_close).abs())
+                .max((c.low - prev_close).abs())
+        };
+        atr = if i == 0 {
+            tr
+        } else if i < ATR_PERIOD {
+            atr + (tr - atr) / (i + 1) as f64
+        } else {
+            (atr * (ATR_PERIOD - 1) as f64 + tr) / ATR_PERIOD as f64
+        };
 
         // 1. 检查未回补 FVG 是否在本根 K 线被完全回补
         let mut idx = active_fvgs.len();
@@ -149,31 +196,25 @@ pub fn detect_fvgs(candles: &[Candle], config: &FvgConfig) -> Vec<FvgZone> {
             }
         }
 
-        // 4. 检测以当前 K 线为第 3 根的新 FVG
+        // 4. 检测以当前 K 线为第 3 根的新 FVG（需满足 ATR 最小缺口阈值）
         if i >= 2 {
             let c0 = candles[i - 2];
-            if c.low > c0.high {
+            let min_gap = atr * atr_mult;
+            let new_zone = if c.low > c0.high && (c.low - c0.high) >= min_gap {
+                Some((FvgZoneKind::BullFvg, c.low, c0.high))
+            } else if c.high < c0.low && (c0.low - c.high) >= min_gap {
+                Some((FvgZoneKind::BearFvg, c0.low, c.high))
+            } else {
+                None
+            };
+            if let Some((kind, top, bottom)) = new_zone {
                 let zi = zones.len();
                 zones.push(FvgZone {
-                    kind: FvgZoneKind::BullFvg,
+                    kind,
                     start_time: c0.open_time,
                     end_time: last_time,
-                    top: c.low,
-                    bottom: c0.high,
-                    filled: false,
-                });
-                active_fvgs.push(zi);
-                if config.show_ifvg {
-                    pending_inversions.push(zi);
-                }
-            } else if c.high < c0.low {
-                let zi = zones.len();
-                zones.push(FvgZone {
-                    kind: FvgZoneKind::BearFvg,
-                    start_time: c0.open_time,
-                    end_time: last_time,
-                    top: c0.low,
-                    bottom: c.high,
+                    top,
+                    bottom,
                     filled: false,
                 });
                 active_fvgs.push(zi);
@@ -184,7 +225,29 @@ pub fn detect_fvgs(candles: &[Candle], config: &FvgConfig) -> Vec<FvgZone> {
         }
     }
 
-    zones
+    // 仅保留最近的 FVG / IFVG，避免历史缺口铺满屏幕
+    let max_fvg = config.max_fvg.max(1);
+    let max_ifvg = config.max_ifvg.max(1);
+    let (mut act_fvg, mut act_ifvg, mut fill_fvg, mut fill_ifvg) = (0usize, 0usize, 0usize, 0usize);
+    let mut kept = Vec::new();
+    for z in zones.into_iter().rev() {
+        if z.filled && !config.show_filled {
+            continue;
+        }
+        let is_ifvg = matches!(z.kind, FvgZoneKind::BullIfvg | FvgZoneKind::BearIfvg);
+        let (count, limit) = match (z.filled, is_ifvg) {
+            (false, false) => (&mut act_fvg, max_fvg),
+            (false, true) => (&mut act_ifvg, max_ifvg),
+            (true, false) => (&mut fill_fvg, max_fvg),
+            (true, true) => (&mut fill_ifvg, max_ifvg),
+        };
+        if *count < limit {
+            *count += 1;
+            kept.push(z);
+        }
+    }
+    kept.reverse();
+    kept
 }
 
 fn zone_base_color(kind: FvgZoneKind, palette: &ThemePalette) -> Color32 {
@@ -229,9 +292,6 @@ pub fn draw_fvg_zones(
     let is_dark = palette.plot_bg.r() < 128;
 
     for z in &zones {
-        if z.filled && !config.show_filled {
-            continue;
-        }
         let end_t = if z.filled {
             z.end_time as f64
         } else {
@@ -357,6 +417,7 @@ mod tests {
             show_ifvg: true,
             show_filled: true,
             mitigation_mode: FvgMitigationMode::Wick,
+            ..Default::default()
         };
         let zones = detect_fvgs(&candles, &cfg);
 
@@ -394,6 +455,7 @@ mod tests {
             show_ifvg: true,
             show_filled: true,
             mitigation_mode: FvgMitigationMode::Close,
+            ..Default::default()
         };
         let zones = detect_fvgs(&candles, &cfg);
 
@@ -428,6 +490,7 @@ mod tests {
             show_ifvg: false,
             show_filled: true,
             mitigation_mode: FvgMitigationMode::Wick,
+            ..Default::default()
         };
         let zones = detect_fvgs(&candles, &cfg);
         assert_eq!(zones.len(), 1);
@@ -435,5 +498,53 @@ mod tests {
         assert_eq!(zones[0].start_time, 10);
         assert_eq!(zones[0].end_time, 40);
         assert!(!zones[0].filled);
+    }
+
+    #[test]
+    fn test_atr_threshold_filters_micro_gaps() {
+        // K 线波幅约 10，但 c2.low - c0.high 仅 0.5（远小于 0.3 * ATR）
+        let candles = vec![
+            candle(0, 95.0, 100.0, 90.0, 99.0),
+            candle(1, 99.0, 106.0, 96.0, 105.0),
+            candle(2, 105.0, 110.5, 100.5, 109.0),
+        ];
+
+        let strict_cfg = FvgConfig {
+            enabled: true,
+            threshold: FvgThresholdMode::Medium,
+            ..Default::default()
+        };
+        assert!(detect_fvgs(&candles, &strict_cfg).is_empty());
+
+        let off_cfg = FvgConfig {
+            enabled: true,
+            threshold: FvgThresholdMode::Off,
+            ..Default::default()
+        };
+        assert_eq!(detect_fvgs(&candles, &off_cfg).len(), 1);
+    }
+
+    #[test]
+    fn test_max_fvg_cap_keeps_most_recent_active_zones() {
+        // 连续单边上涨，产生多个未回补 Bull FVG
+        let candles: Vec<Candle> = (0..10)
+            .map(|i| {
+                let base = 100.0 + i as f64 * 20.0;
+                candle(i, base, base + 12.0, base - 2.0, base + 10.0)
+            })
+            .collect();
+
+        let cfg = FvgConfig {
+            enabled: true,
+            show_ifvg: false,
+            show_filled: false,
+            threshold: FvgThresholdMode::Off,
+            max_fvg: 3,
+            ..Default::default()
+        };
+        let zones = detect_fvgs(&candles, &cfg);
+        assert_eq!(zones.len(), 3);
+        let starts: Vec<i64> = zones.iter().map(|z| z.start_time).collect();
+        assert_eq!(starts, vec![5, 6, 7]);
     }
 }

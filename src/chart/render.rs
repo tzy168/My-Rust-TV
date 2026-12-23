@@ -613,7 +613,7 @@ pub fn draw_ohlc_hud(
     tf: Timeframe,
     candle: Option<Candle>,
     palette: &ThemePalette,
-) {
+) -> Rect {
     // TradingView-style clean translucent legend row with colored OHLC values
     let title = format!("{symbol} · {} · Binance 永续", tf.as_str());
     let title_g = painter.layout_no_wrap(title, FontId::proportional(13.0), palette.text_primary);
@@ -682,6 +682,7 @@ pub fn draw_ohlc_hud(
         painter.galley(Pos2::new(x, cy - gh * 0.5), g, col);
         x += gw + trail;
     }
+    bg_rect
 }
 
 #[allow(clippy::too_many_arguments)]
