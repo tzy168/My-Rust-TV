@@ -54,11 +54,12 @@ jobs:
           fi
           echo "Using Android NDK: $NDK_DIR"
           echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
 
       - name: Build Rust shared library (arm64-v8a)
         shell: bash
         run: |
-          cargo ndk --manifest-path android/rust/Cargo.toml -t arm64-v8a -p 24 -o android/app/src/main/jniLibs build --release
+          (cd android/rust && cargo ndk -t arm64-v8a -p 24 -o ../app/src/main/jniLibs build --release)
 
           SO_PATH="android/app/src/main/jniLibs/arm64-v8a/libmy_rust_tv.so"
           READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
