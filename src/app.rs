@@ -1,5 +1,5 @@
 use crate::binance::BinanceFeed;
-use crate::chart::{render_chart, ChartInteractionState, ChartTradeAction};
+use crate::chart::{render_chart, ChartInteractionState, ChartTradeAction, FvgMitigationMode};
 use crate::drawing::{DrawingStore, ToolKind};
 use crate::model::{
     app_data_dir, load_json, merge_older_candles, merge_recent_candles, save_json, upsert_candle,
@@ -503,6 +503,93 @@ impl MyRustTvApp {
                         self.config.candle_style = self.config.candle_style.toggle();
                         self.save_config();
                     }
+
+                    toolbar_divider(ui, palette);
+
+                    // FVG / IFVG indicator toggle & options menu
+                    if pill_button(ui, "FVG", self.config.fvg.enabled, palette)
+                        .on_hover_text("开启 / 关闭 FVG 与 IFVG 缺口识别")
+                        .clicked()
+                    {
+                        self.config.fvg.enabled = !self.config.fvg.enabled;
+                        self.save_config();
+                    }
+                    let (frect, fresp) =
+                        ui.allocate_exact_size(Vec2::new(20.0, 26.0), Sense::click());
+                    if ui.is_rect_visible(frect) {
+                        if fresp.hovered() {
+                            ui.painter()
+                                .rect_filled(frect, Rounding::same(4.0), palette.hover_bg);
+                        }
+                        draw_chevron_down(
+                            ui.painter(),
+                            Rect::from_center_size(frect.center(), Vec2::splat(12.0)),
+                            if self.config.fvg.enabled {
+                                palette.active_text
+                            } else if fresp.hovered() {
+                                palette.text_primary
+                            } else {
+                                palette.text_secondary
+                            },
+                        );
+                    }
+                    if fresp.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let fvg_menu_id = ui.make_persistent_id("fvg_options_menu");
+                    let fresp = fresp.on_hover_text("FVG / IFVG 设置");
+                    if fresp.clicked() {
+                        ui.memory_mut(|m| m.toggle_popup(fvg_menu_id));
+                    }
+                    egui::popup_below_widget(
+                        ui,
+                        fvg_menu_id,
+                        &fresp,
+                        egui::PopupCloseBehavior::CloseOnClickOutside,
+                        |ui| {
+                            ui.set_min_width(176.0);
+                            let mut changed = false;
+                            changed |= ui
+                                .checkbox(&mut self.config.fvg.enabled, "启用 FVG 识别")
+                                .changed();
+                            changed |= ui
+                                .checkbox(&mut self.config.fvg.show_ifvg, "显示 IFVG (反转缺口)")
+                                .changed();
+                            changed |= ui
+                                .checkbox(
+                                    &mut self.config.fvg.show_filled,
+                                    "保留已回补缺口 (淡化)",
+                                )
+                                .changed();
+                            ui.separator();
+                            ui.label(
+                                RichText::new("完全回补判定")
+                                    .size(11.0)
+                                    .color(palette.text_secondary),
+                            );
+                            ui.horizontal(|ui| {
+                                for (mode, label) in [
+                                    (FvgMitigationMode::Wick, "影线回补"),
+                                    (FvgMitigationMode::Close, "收盘回补"),
+                                ] {
+                                    if ui
+                                        .selectable_label(
+                                            self.config.fvg.mitigation_mode == mode,
+                                            label,
+                                        )
+                                        .clicked()
+                                        && self.config.fvg.mitigation_mode != mode
+                                    {
+                                        self.config.fvg.mitigation_mode = mode;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                            if changed {
+                                self.save_config();
+                            }
+                        },
+                    );
 
                     // Right-aligned compact utility area
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1816,6 +1903,7 @@ impl eframe::App for MyRustTvApp {
                     &mut self.config.magnet_enabled,
                     self.config.default_risk_usdt,
                     self.config.candle_style,
+                    &self.config.fvg,
                     &palette,
                     &self.status,
                     self.feed.server_time_offset_ms(),

@@ -1,3 +1,4 @@
+use crate::chart::FvgConfig;
 use crate::theme::{CandleStyle, ThemeMode};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -133,6 +134,7 @@ pub struct AppConfig {
     pub candle_style: CandleStyle,
     pub confirm_orders: bool,
     pub max_order_notional_usdt: f64,
+    pub fvg: FvgConfig,
 }
 
 impl Default for AppConfig {
@@ -154,6 +156,7 @@ impl Default for AppConfig {
             candle_style: CandleStyle::Solid,
             confirm_orders: true,
             max_order_notional_usdt: 10_000.0,
+            fvg: FvgConfig::default(),
         }
     }
 }

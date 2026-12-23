@@ -1,5 +1,8 @@
+mod fvg;
 mod popup;
 mod render;
+
+pub use fvg::{FvgConfig, FvgMitigationMode};
 
 use crate::drawing::{
     snap_to_ohlc, Anchor, Drawing, DrawingKind, DrawingStore, DrawingStyle, HitPart, ToolKind,
@@ -12,6 +15,7 @@ use chrono::Local;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use std::time::Duration;
 
+use fvg::draw_fvg_zones;
 use popup::render_drawing_popup;
 use render::{
     draw_candles_and_volume, draw_dashed_segment, draw_exchange_overlays, draw_measure_overlay,
@@ -103,6 +107,7 @@ pub fn render_chart(
     magnet_enabled: &mut bool,
     default_risk_usdt: f64,
     candle_style: CandleStyle,
+    fvg_config: &FvgConfig,
     palette: &ThemePalette,
     status: &ConnectionStatus,
     server_time_offset_ms: i64,
@@ -384,6 +389,15 @@ pub fn render_chart(
             palette.text_muted,
         );
     } else {
+        draw_fvg_zones(
+            &plot_painter,
+            plot_rect,
+            candles,
+            &transform,
+            interval_ms,
+            fvg_config,
+            palette,
+        );
         draw_candles_and_volume(
             &plot_painter,
             plot_rect,
