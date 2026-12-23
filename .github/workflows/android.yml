@@ -3,7 +3,15 @@ name: Build Android APK
 on:
   workflow_dispatch:
   push:
+    branches: ["main"]
     tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -15,6 +23,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -39,9 +49,9 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "8.7"
+          gradle-version: 8.7
 
-      - name: Resolve Android NDK
+      - name: Resolve Android NDK & build metadata
         shell: bash
         run: |
           NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK:-${ANDROID_NDK_LATEST_HOME:-}}}"
@@ -52,9 +62,16 @@ jobs:
             echo "Error: Android NDK not found" >&2
             exit 1
           fi
+          APP_VER=$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)
+          SHORT_SHA="${GITHUB_SHA:0:7}"
           echo "Using Android NDK: $NDK_DIR"
-          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
+          {
+            echo "ANDROID_NDK_HOME=$NDK_DIR"
+            echo "ANDROID_NDK_ROOT=$NDK_DIR"
+            echo "APP_VER=$APP_VER"
+            echo "APP_BUILD_NUMBER=${GITHUB_RUN_NUMBER:-1}"
+            echo "APP_BUILD_SHA=$SHORT_SHA"
+          } >> "$GITHUB_ENV"
 
       - name: Build Rust shared library (arm64-v8a)
         shell: bash
@@ -85,10 +102,14 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          APP_VER=$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VERSION_NAME="$APP_VER"
+          else
+            VERSION_NAME="${APP_VER}-dev.${APP_BUILD_NUMBER}+${APP_BUILD_SHA}"
+          fi
           gradle -p android assembleRelease --no-daemon \
-            -PversionName="$APP_VER" \
-            -PversionCode="${GITHUB_RUN_NUMBER:-1}"
+            -PversionName="$VERSION_NAME" \
+            -PversionCode="$APP_BUILD_NUMBER"
           mkdir -p dist
           cp android/app/build/outputs/apk/release/app-release.apk "dist/My-Rust-TV-android-arm64.apk"
 
@@ -97,3 +118,33 @@ jobs:
         with:
           name: android-arm64-apk
           path: dist/My-Rust-TV-android-arm64.apk
+
+      - name: Move rolling android-latest tag
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f android-latest HEAD
+          git push -f origin refs/tags/android-latest
+
+      - name: Publish rolling android-latest Release
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: android-latest
+          name: Android Latest (#${{ env.APP_BUILD_NUMBER }} · ${{ env.APP_BUILD_SHA }})
+          prerelease: true
+          body: |
+            Android 滚动测试版（每次 `main` 更新自动构建）。
+            - 版本：`v${{ env.APP_VER }}-dev.${{ env.APP_BUILD_NUMBER }}+${{ env.APP_BUILD_SHA }}`
+            - 提交：`${{ github.sha }}`
+            - 架构：`arm64-v8a`
+          files: dist/My-Rust-TV-android-arm64.apk
+
+      - name: Attach APK to versioned Release
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: dist/My-Rust-TV-android-arm64.apk

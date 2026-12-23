@@ -241,7 +241,9 @@ pub fn draw_fvg_zones(
             continue;
         }
 
-        let x1 = transform.time_to_x(z.start_time as f64).max(plot_rect.left());
+        let x1 = transform
+            .time_to_x(z.start_time as f64)
+            .max(plot_rect.left());
         let x2 = transform.time_to_x(end_t).min(plot_rect.right());
         if x2 <= x1 + 0.5 {
             continue;
@@ -381,8 +383,8 @@ mod tests {
         let candles = vec![
             candle(0, 110.0, 112.0, 105.0, 106.0),
             candle(1, 106.0, 106.0, 95.0, 96.0),
-            candle(2, 96.0, 100.0, 92.0, 94.0),   // Bear FVG [100, 105]
-            candle(3, 94.0, 106.0, 93.0, 103.0),  // 影线刺破但收盘在内部
+            candle(2, 96.0, 100.0, 92.0, 94.0), // Bear FVG [100, 105]
+            candle(3, 94.0, 106.0, 93.0, 103.0), // 影线刺破但收盘在内部
             candle(4, 103.0, 109.0, 102.0, 108.0), // 收盘突破上沿 -> 回补 + 生成活跃 Bullish IFVG
             candle(5, 108.0, 110.0, 102.0, 106.0), // 回踩不破下沿，继续延伸
         ];

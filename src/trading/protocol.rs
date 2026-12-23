@@ -765,9 +765,27 @@ mod tests {
             market_min_qty: Decimal::from_str("0.01").unwrap(),
             min_notional: Decimal::from_str("5").unwrap(),
         };
-        assert!(check_min_notional(Decimal::from_str("0.001").unwrap(), 1000.0, Some(&filter), false).is_err());
-        assert!(check_min_notional(Decimal::from_str("0.001").unwrap(), 1000.0, Some(&filter), true).is_ok());
-        assert!(check_min_notional(Decimal::from_str("0.01").unwrap(), 1000.0, Some(&filter), false).is_ok());
+        assert!(check_min_notional(
+            Decimal::from_str("0.001").unwrap(),
+            1000.0,
+            Some(&filter),
+            false
+        )
+        .is_err());
+        assert!(check_min_notional(
+            Decimal::from_str("0.001").unwrap(),
+            1000.0,
+            Some(&filter),
+            true
+        )
+        .is_ok());
+        assert!(check_min_notional(
+            Decimal::from_str("0.01").unwrap(),
+            1000.0,
+            Some(&filter),
+            false
+        )
+        .is_ok());
 
         assert!(matches!(
             parse_user_ws_message(r#"{"e":"listenKeyExpired","E":1700000000000}"#),

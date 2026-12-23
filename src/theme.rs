@@ -168,13 +168,23 @@ pub fn apply_egui_theme(ctx: &egui::Context, mode: ThemeMode) {
         offset: Vec2::new(0.0, 6.0),
         blur: 18.0,
         spread: 0.0,
-        color: Color32::from_rgba_unmultiplied(0, 0, 0, if mode == ThemeMode::Dark { 120 } else { 36 }),
+        color: Color32::from_rgba_unmultiplied(
+            0,
+            0,
+            0,
+            if mode == ThemeMode::Dark { 120 } else { 36 },
+        ),
     };
     visuals.window_shadow = egui::epaint::Shadow {
         offset: Vec2::new(0.0, 10.0),
         blur: 28.0,
         spread: 0.0,
-        color: Color32::from_rgba_unmultiplied(0, 0, 0, if mode == ThemeMode::Dark { 150 } else { 46 }),
+        color: Color32::from_rgba_unmultiplied(
+            0,
+            0,
+            0,
+            if mode == ThemeMode::Dark { 150 } else { 46 },
+        ),
     };
     visuals.extreme_bg_color = p.input_bg;
     visuals.faint_bg_color = p.surface_bg;
@@ -257,13 +267,24 @@ pub fn pill_button(ui: &mut Ui, label: &str, selected: bool, p: &ThemePalette) -
     resp
 }
 
-pub fn accent_button(ui: &mut Ui, label: &str, width: f32, height: f32, p: &ThemePalette) -> Response {
+pub fn accent_button(
+    ui: &mut Ui,
+    label: &str,
+    width: f32,
+    height: f32,
+    p: &ThemePalette,
+) -> Response {
     let resp = ui.add_sized(
         Vec2::new(width, height),
-        egui::Button::new(egui::RichText::new(label).size(12.0).color(Color32::WHITE).strong())
-            .fill(p.accent)
-            .stroke(Stroke::NONE)
-            .rounding(Rounding::same(4.0)),
+        egui::Button::new(
+            egui::RichText::new(label)
+                .size(12.0)
+                .color(Color32::WHITE)
+                .strong(),
+        )
+        .fill(p.accent)
+        .stroke(Stroke::NONE)
+        .rounding(Rounding::same(4.0)),
     );
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -271,7 +292,13 @@ pub fn accent_button(ui: &mut Ui, label: &str, width: f32, height: f32, p: &Them
     resp
 }
 
-pub fn ghost_button(ui: &mut Ui, label: &str, width: f32, height: f32, p: &ThemePalette) -> Response {
+pub fn ghost_button(
+    ui: &mut Ui,
+    label: &str,
+    width: f32,
+    height: f32,
+    p: &ThemePalette,
+) -> Response {
     let resp = ui.add_sized(
         Vec2::new(width, height),
         egui::Button::new(egui::RichText::new(label).size(12.0).color(p.text_primary))
@@ -336,12 +363,21 @@ pub fn underline_tab(ui: &mut Ui, label: &str, selected: bool, p: &ThemePalette)
         } else {
             p.text_secondary
         };
-        ui.painter()
-            .galley(Pos2::new(rect.center().x - text_size.x * 0.5, rect.center().y - text_size.y * 0.5 - 1.0), galley, fg);
+        ui.painter().galley(
+            Pos2::new(
+                rect.center().x - text_size.x * 0.5,
+                rect.center().y - text_size.y * 0.5 - 1.0,
+            ),
+            galley,
+            fg,
+        );
         if selected {
             let y = rect.bottom() - 1.5;
             ui.painter().line_segment(
-                [Pos2::new(rect.left() + 2.0, y), Pos2::new(rect.right() - 2.0, y)],
+                [
+                    Pos2::new(rect.left() + 2.0, y),
+                    Pos2::new(rect.right() - 2.0, y),
+                ],
                 Stroke::new(2.0_f32, p.accent),
             );
         }
@@ -365,7 +401,10 @@ pub fn tv_input_field(
     let focused = ui.ctx().memory(|m| m.has_focus(id));
     let frame = egui::Frame::none()
         .fill(p.input_bg)
-        .stroke(Stroke::new(1.0_f32, if focused { p.accent } else { p.border_strong }))
+        .stroke(Stroke::new(
+            1.0_f32,
+            if focused { p.accent } else { p.border_strong },
+        ))
         .rounding(Rounding::same(4.0))
         .inner_margin(egui::Margin::symmetric(8.0, 5.0));
     frame
@@ -403,7 +442,10 @@ pub fn tv_inline_number_field(
     let mut suffix_clicked = false;
     let frame = egui::Frame::none()
         .fill(p.input_bg)
-        .stroke(Stroke::new(1.0_f32, if focused { p.accent } else { p.border_strong }))
+        .stroke(Stroke::new(
+            1.0_f32,
+            if focused { p.accent } else { p.border_strong },
+        ))
         .rounding(Rounding::same(4.0))
         .inner_margin(egui::Margin::symmetric(8.0, 5.0));
     let inner = frame
@@ -415,7 +457,9 @@ pub fn tv_inline_number_field(
                         .size(11.5)
                         .color(p.text_secondary),
                 );
-                let suffix_w = suffix.map(|s| s.chars().count() as f32 * 10.5 + 8.0).unwrap_or(0.0);
+                let suffix_w = suffix
+                    .map(|s| s.chars().count() as f32 * 10.5 + 8.0)
+                    .unwrap_or(0.0);
                 let edit_w = (ui.available_width() - suffix_w).max(40.0);
                 let resp = ui.add(
                     egui::TextEdit::singleline(text)
@@ -429,10 +473,8 @@ pub fn tv_inline_number_field(
                 );
                 if let Some(suf) = suffix {
                     let sresp = ui.add(
-                        egui::Button::new(
-                            egui::RichText::new(suf).size(11.0).color(p.active_text),
-                        )
-                        .frame(false),
+                        egui::Button::new(egui::RichText::new(suf).size(11.0).color(p.active_text))
+                            .frame(false),
                     );
                     if sresp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -650,7 +692,10 @@ pub fn draw_search_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
     let rad = r.width() * 0.28;
     painter.circle_stroke(c, rad, s);
     let dir = Vec2::new(0.707, 0.707);
-    painter.line_segment([c + dir * rad, Pos2::new(r.right() - 1.0, r.bottom() - 1.0)], s);
+    painter.line_segment(
+        [c + dir * rad, Pos2::new(r.right() - 1.0, r.bottom() - 1.0)],
+        s,
+    );
 }
 
 pub fn draw_settings_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
@@ -671,14 +716,26 @@ pub fn draw_candles_icon(painter: &egui::Painter, r: Rect, fg: Color32, hollow: 
     let s = Stroke::new(1.2_f32, fg);
     let x1 = r.left() + r.width() * 0.3;
     let x2 = r.left() + r.width() * 0.7;
-    painter.line_segment([Pos2::new(x1, r.top() + 1.0), Pos2::new(x1, r.bottom() - 1.0)], s);
+    painter.line_segment(
+        [
+            Pos2::new(x1, r.top() + 1.0),
+            Pos2::new(x1, r.bottom() - 1.0),
+        ],
+        s,
+    );
     let b1 = Rect::from_center_size(Pos2::new(x1, r.center().y + 1.0), Vec2::new(4.2, 6.5));
     if hollow {
         painter.rect_stroke(b1, 0.5, s);
     } else {
         painter.rect_filled(b1, 0.5, fg);
     }
-    painter.line_segment([Pos2::new(x2, r.top() + 1.5), Pos2::new(x2, r.bottom() - 2.0)], s);
+    painter.line_segment(
+        [
+            Pos2::new(x2, r.top() + 1.5),
+            Pos2::new(x2, r.bottom() - 2.0),
+        ],
+        s,
+    );
     let b2 = Rect::from_center_size(Pos2::new(x2, r.center().y - 1.5), Vec2::new(4.2, 6.0));
     painter.rect_filled(b2, 0.5, fg);
 }
@@ -689,20 +746,35 @@ pub fn draw_magnet_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
     let half = r.width() * 0.32;
     let arch_y = r.bottom() - 4.8;
     let top_y = r.top() + 2.0;
-    painter.line_segment([Pos2::new(cx - half, top_y), Pos2::new(cx - half, arch_y)], s);
-    painter.line_segment([Pos2::new(cx + half, top_y), Pos2::new(cx + half, arch_y)], s);
+    painter.line_segment(
+        [Pos2::new(cx - half, top_y), Pos2::new(cx - half, arch_y)],
+        s,
+    );
+    painter.line_segment(
+        [Pos2::new(cx + half, top_y), Pos2::new(cx + half, arch_y)],
+        s,
+    );
     let mut pts = Vec::with_capacity(9);
     for i in 0..=8 {
         let a = std::f32::consts::PI * (1.0 - i as f32 / 8.0);
-        pts.push(Pos2::new(cx + a.cos() * half, arch_y + a.sin() * (half * 0.85)));
+        pts.push(Pos2::new(
+            cx + a.cos() * half,
+            arch_y + a.sin() * (half * 0.85),
+        ));
     }
     painter.add(Shape::line(pts, s));
     painter.line_segment(
-        [Pos2::new(cx - half - 1.0, top_y + 2.5), Pos2::new(cx - half + 1.0, top_y + 2.5)],
+        [
+            Pos2::new(cx - half - 1.0, top_y + 2.5),
+            Pos2::new(cx - half + 1.0, top_y + 2.5),
+        ],
         Stroke::new(1.2_f32, fg),
     );
     painter.line_segment(
-        [Pos2::new(cx + half - 1.0, top_y + 2.5), Pos2::new(cx + half + 1.0, top_y + 2.5)],
+        [
+            Pos2::new(cx + half - 1.0, top_y + 2.5),
+            Pos2::new(cx + half + 1.0, top_y + 2.5),
+        ],
         Stroke::new(1.2_f32, fg),
     );
 }

@@ -8,6 +8,7 @@ mod theme;
 mod trade_panel;
 mod trading;
 mod transform;
+mod updater;
 
 use app::MyRustTvApp;
 use egui::{FontData, FontDefinitions, FontFamily};

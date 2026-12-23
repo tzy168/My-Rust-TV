@@ -22,8 +22,10 @@ use crate::trading::{
     PositionInfo, TradeConnectionStatus, TradeEvent, TradingService,
 };
 use crate::transform::{ChartTransform, Viewport};
+use crate::updater::{current_version_label, spawn_update_check, ReleaseInfo, UpdateState};
 use egui::{Color32, Frame, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
 use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 const TOAST_TTL: Duration = Duration::from_secs(4);
@@ -54,6 +56,7 @@ enum SettingsTab {
     Chart,
     Network,
     Api,
+    About,
 }
 
 pub struct MyRustTvApp {
@@ -86,6 +89,9 @@ pub struct MyRustTvApp {
     pending_confirm: Option<PendingTradeConfirm>,
     toast: Option<(bool, String, Instant)>,
     drawings_save_deadline: Option<Instant>,
+    update_state: UpdateState,
+    update_rx: Option<Receiver<Result<ReleaseInfo, String>>>,
+    update_silent: bool,
     initialized: bool,
     need_reset_view: bool,
 }
@@ -147,8 +153,45 @@ impl MyRustTvApp {
             pending_confirm: None,
             toast: None,
             drawings_save_deadline: None,
+            update_state: UpdateState::Idle,
+            update_rx: None,
+            update_silent: false,
             initialized: false,
             need_reset_view: true,
+        }
+    }
+
+    fn trigger_update_check(&mut self, ctx: &egui::Context, silent: bool) {
+        self.update_silent = silent;
+        if !silent {
+            self.update_state = UpdateState::Checking;
+        }
+        self.update_rx = Some(spawn_update_check(
+            &self.feed.rt_handle(),
+            self.config.proxy_url.clone(),
+            ctx.clone(),
+        ));
+    }
+
+    fn poll_update_events(&mut self) {
+        let Some(rx) = &self.update_rx else {
+            return;
+        };
+        if let Ok(res) = rx.try_recv() {
+            self.update_rx = None;
+            match res {
+                Ok(info) => {
+                    if !self.update_silent && info.has_update {
+                        self.set_toast(true, format!("发现新版本：{}", info.title));
+                    }
+                    self.update_state = UpdateState::Result(info);
+                }
+                Err(err) => {
+                    if !self.update_silent {
+                        self.update_state = UpdateState::Error(err);
+                    }
+                }
+            }
         }
     }
 
@@ -642,20 +685,38 @@ impl MyRustTvApp {
                             self.show_trade_panels = !self.show_trade_panels;
                         }
 
-                        // Settings gear button (consolidates Chart, Proxy, API & Risk)
-                        if top_icon_button(
+                        // Settings gear button (consolidates Chart, Proxy, API & Updates)
+                        let has_update = matches!(
+                            &self.update_state,
+                            UpdateState::Result(info) if info.has_update
+                        );
+                        let settings_resp = top_icon_button(
                             ui,
                             self.show_settings_modal,
-                            if cfg!(target_os = "macos") {
+                            if has_update {
+                                "发现新版本！点击打开「设置 → 关于与更新」"
+                            } else if cfg!(target_os = "macos") {
                                 "设置 (Cmd+,)"
                             } else {
                                 "设置 (Ctrl+,)"
                             },
                             palette,
                             draw_settings_icon,
-                        )
-                        .clicked()
-                        {
+                        );
+                        if has_update {
+                            ui.painter().circle_filled(
+                                Pos2::new(
+                                    settings_resp.rect.right() - 4.0,
+                                    settings_resp.rect.top() + 5.0,
+                                ),
+                                3.5,
+                                palette.bull,
+                            );
+                        }
+                        if settings_resp.clicked() {
+                            if has_update {
+                                self.settings_tab = SettingsTab::About;
+                            }
                             self.show_settings_modal = !self.show_settings_modal;
                         }
 
@@ -1194,6 +1255,7 @@ impl MyRustTvApp {
                                             (SettingsTab::Chart, "图表与外观"),
                                             (SettingsTab::Network, "网络与代理"),
                                             (SettingsTab::Api, "实盘 API 与风控"),
+                                            (SettingsTab::About, "关于与更新"),
                                         ] {
                                             let selected = self.settings_tab == tab;
                                             let (rr, rresp) = ui.allocate_exact_size(
@@ -1514,6 +1576,9 @@ impl MyRustTvApp {
                                                             cfg_dirty = true;
                                                         }
                                                     }
+                                                    SettingsTab::About => {
+                                                        self.render_about_settings(ui, ctx, palette);
+                                                    }
                                                 }
                                             });
                                     });
@@ -1531,6 +1596,163 @@ impl MyRustTvApp {
         }
         if close {
             self.show_settings_modal = false;
+        }
+    }
+
+    fn render_about_settings(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &ThemePalette,
+    ) {
+        ui.label(
+            RichText::new("版本与更新")
+                .size(12.5)
+                .strong()
+                .color(palette.text_primary),
+        );
+        ui.add_space(4.0);
+        Frame::none()
+            .fill(palette.surface_bg)
+            .stroke(Stroke::new(1.0_f32, palette.border))
+            .rounding(Rounding::same(6.0))
+            .inner_margin(Margin::same(10.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("当前版本")
+                            .size(12.0)
+                            .color(palette.text_secondary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(current_version_label())
+                                .size(12.0)
+                                .strong()
+                                .color(palette.text_primary),
+                        );
+                    });
+                });
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(if cfg!(target_os = "android") {
+                            "Android 端追踪 GitHub Releases 的 android-latest 滚动构建（可配合 Obtainium 自动提醒更新），检查更新自动复用代理设置。"
+                        } else {
+                            "桌面端追踪 GitHub Releases 最新正式版本，检查更新自动复用代理设置。"
+                        })
+                        .size(11.5)
+                        .color(palette.text_secondary),
+                    )
+                    .wrap(),
+                );
+            });
+
+        ui.add_space(12.0);
+        let checking =
+            matches!(self.update_state, UpdateState::Checking) || self.update_rx.is_some();
+        if accent_button(
+            ui,
+            if checking {
+                "正在检查更新..."
+            } else {
+                "检查更新"
+            },
+            116.0,
+            30.0,
+            palette,
+        )
+        .clicked()
+            && !checking
+        {
+            self.trigger_update_check(ctx, false);
+        }
+
+        ui.add_space(12.0);
+        match self.update_state.clone() {
+            UpdateState::Idle => {}
+            UpdateState::Checking => {
+                ui.label(
+                    RichText::new("正在连接 GitHub Releases 获取最新版本信息...")
+                        .size(11.5)
+                        .color(palette.text_secondary),
+                );
+            }
+            UpdateState::Error(err) => {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "检查失败：{err}（若网络受限请在「网络与代理」配置 HTTP 代理后重试）"
+                        ))
+                        .size(11.5)
+                        .color(palette.bear),
+                    )
+                    .wrap(),
+                );
+            }
+            UpdateState::Result(info) => {
+                Frame::none()
+                    .fill(palette.surface_bg)
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if info.has_update {
+                            palette.bull
+                        } else {
+                            palette.border
+                        },
+                    ))
+                    .rounding(Rounding::same(6.0))
+                    .inner_margin(Margin::same(10.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(if info.has_update {
+                                format!("发现新版本：{}", info.title)
+                            } else {
+                                format!("已是最新：{}", info.title)
+                            })
+                            .size(12.5)
+                            .strong()
+                            .color(if info.has_update {
+                                palette.bull
+                            } else {
+                                palette.text_primary
+                            }),
+                        );
+                        if !info.published_at.is_empty() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "发布时间 (UTC)：{} · {}",
+                                    info.published_at, info.tag_name
+                                ))
+                                .size(11.0)
+                                .color(palette.text_muted),
+                            );
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let dl_label = if cfg!(target_os = "android") {
+                                "下载新版 APK"
+                            } else {
+                                "打开发布页"
+                            };
+                            if accent_button(ui, dl_label, 112.0, 28.0, palette).clicked() {
+                                ctx.open_url(egui::OpenUrl::new_tab(info.download_url.clone()));
+                            }
+                            if ghost_button(ui, "复制链接", 84.0, 28.0, palette).clicked() {
+                                ctx.copy_text(info.download_url.clone());
+                                self.set_toast(true, "已复制下载链接".into());
+                            }
+                            if cfg!(target_os = "android")
+                                && ghost_button(ui, "发布页", 70.0, 28.0, palette).clicked()
+                            {
+                                ctx.open_url(egui::OpenUrl::new_tab(info.page_url.clone()));
+                            }
+                        });
+                    });
+            }
         }
     }
 
@@ -1848,6 +2070,7 @@ impl eframe::App for MyRustTvApp {
         if !self.initialized {
             self.initialized = true;
             self.switch_feed(ctx, false);
+            self.trigger_update_check(ctx, true);
             if let Some((k, s)) = load_credentials() {
                 self.api_modal.api_key_input = k.clone();
                 self.api_modal.has_saved_secret = true;
@@ -1877,6 +2100,7 @@ impl eframe::App for MyRustTvApp {
 
         self.poll_market_events();
         self.poll_trade_events();
+        self.poll_update_events();
         self.flush_drawings_save_if_due(ctx);
 
         if let Some((_, _, t)) = &self.toast {
