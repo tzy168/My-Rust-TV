@@ -10,6 +10,7 @@ use crate::trading::{OpenOrder, PositionInfo};
 use crate::transform::{ChartTransform, Viewport};
 use chrono::Local;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use std::time::Duration;
 
 use popup::render_drawing_popup;
 use render::{
@@ -45,6 +46,7 @@ pub enum ChartTradeAction {
         new_price: f64,
     },
     OrderFromPositionBox {
+        is_long: bool,
         entry_price: f64,
         stop_price: f64,
         target_price: f64,
@@ -57,11 +59,29 @@ pub struct ChartInteractionState {
     pub selected_id: Option<u64>,
     pub edit_popup_id: Option<u64>,
     pub edit_popup_pos: Pos2,
+    edit_popup_ts_ms: i64,
     placing: Option<PlacingState>,
     dragging: Option<DragState>,
     dragging_order: Option<(OpenOrder, f64)>,
     measure: Option<(Anchor, Anchor)>,
     measuring_active: bool,
+}
+
+impl ChartInteractionState {
+    pub fn reset_transient(&mut self) {
+        self.selected_id = None;
+        self.edit_popup_id = None;
+        self.placing = None;
+        self.dragging = None;
+        self.dragging_order = None;
+        self.measure = None;
+        self.measuring_active = false;
+    }
+
+    pub fn cancel_placing(&mut self) {
+        self.placing = None;
+        self.measuring_active = false;
+    }
 }
 
 #[derive(Default)]
@@ -85,6 +105,8 @@ pub fn render_chart(
     candle_style: CandleStyle,
     palette: &ThemePalette,
     status: &ConnectionStatus,
+    server_time_offset_ms: i64,
+    block_shortcuts: bool,
     positions: &[PositionInfo],
     open_orders: &[OpenOrder],
     drawings: &mut DrawingStore,
@@ -153,17 +175,19 @@ pub fn render_chart(
         out.config_dirty = true;
     }
 
-    handle_shortcuts(
-        ui.ctx(),
-        candles,
-        interval_ms,
-        &mut transform,
-        active_tool,
-        magnet_enabled,
-        drawings,
-        state,
-        &mut out,
-    );
+    if !block_shortcuts {
+        handle_shortcuts(
+            ui.ctx(),
+            candles,
+            interval_ms,
+            &mut transform,
+            active_tool,
+            magnet_enabled,
+            drawings,
+            state,
+            &mut out,
+        );
+    }
 
     // Axis hover cursors
     if price_resp.hovered() || price_resp.dragged() {
@@ -244,6 +268,11 @@ pub fn render_chart(
             if transform.viewport.auto_fit_y {
                 transform.fit_y_to_candles(candles);
             }
+            if let Some(first) = candles.first() {
+                if transform.viewport.t_min <= (first.open_time + interval_ms * 20) as f64 {
+                    out.need_older_history = true;
+                }
+            }
         }
     } else if plot_resp.hovered() {
         if let Some(factor) = compute_zoom_factor(scroll_y) {
@@ -253,6 +282,11 @@ pub fn render_chart(
             transform.zoom_x(anchor_x, factor, interval_ms);
             if transform.viewport.auto_fit_y {
                 transform.fit_y_to_candles(candles);
+            }
+            if let Some(first) = candles.first() {
+                if transform.viewport.t_min <= (first.open_time + interval_ms * 20) as f64 {
+                    out.need_older_history = true;
+                }
             }
         }
     }
@@ -378,21 +412,30 @@ pub fn render_chart(
                 4.0,
                 4.0,
             );
-            let rem_secs = (last.close_time - Local::now().timestamp_millis()).max(0) / 1000;
+            let now_ms = Local::now().timestamp_millis() + server_time_offset_ms;
+            let rem_secs = (last.close_time - now_ms).max(0) / 1000;
+            let countdown = if rem_secs >= 86_400 {
+                format!("{}d {:02}h", rem_secs / 86_400, (rem_secs % 86_400) / 3600)
+            } else if rem_secs >= 3600 {
+                format!(
+                    "{:02}:{:02}:{:02}",
+                    rem_secs / 3600,
+                    (rem_secs % 3600) / 60,
+                    rem_secs % 60
+                )
+            } else {
+                format!("{:02}:{:02}", rem_secs / 60, rem_secs % 60)
+            };
             draw_price_badge(
                 painter,
                 price_axis_rect,
                 live_y,
-                &format!(
-                    "{}\n{:02}:{:02}",
-                    format_price(last.close),
-                    rem_secs / 60,
-                    rem_secs % 60
-                ),
+                &format!("{}\n{}", format_price(last.close), countdown),
                 live_color,
                 Color32::WHITE,
                 28.0,
             );
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
     }
 
@@ -570,6 +613,7 @@ pub fn render_chart(
             ui.ctx(),
             edit_id,
             state.edit_popup_pos,
+            state.edit_popup_ts_ms,
             drawings,
             palette,
             &mut out,
@@ -689,6 +733,10 @@ fn handle_plot_mouse(
     snapped_ring: &mut Option<Pos2>,
     out: &mut ChartRenderOutput,
 ) {
+    if candles.is_empty() {
+        return;
+    }
+
     if plot_resp.double_clicked() && *active_tool == ToolKind::Cursor && state.selected_id.is_none()
     {
         transform.reset_view(candles, interval_ms);
@@ -700,6 +748,7 @@ fn handle_plot_mouse(
                 state.selected_id = Some(id);
                 state.edit_popup_id = Some(id);
                 state.edit_popup_pos = pos;
+                state.edit_popup_ts_ms = transform.x_to_time(pos.x) as i64;
             } else {
                 state.edit_popup_id = None;
             }
@@ -709,11 +758,20 @@ fn handle_plot_mouse(
     if plot_resp.clicked() {
         if let Some(pos) = plot_resp.interact_pointer_pos() {
             state.edit_popup_id = None;
-            if let Some(act) =
-                hit_test_trade_buttons(symbol, positions, open_orders, pos, plot_rect, transform)
+            if *active_tool == ToolKind::Cursor {
+                if let Some(act) = hit_test_trade_buttons(
+                    symbol,
+                    positions,
+                    open_orders,
+                    pos,
+                    plot_rect,
+                    transform,
+                ) {
+                    out.trade_action = Some(act);
+                    return;
+                }
+            }
             {
-                out.trade_action = Some(act);
-            } else {
                 let anchor = resolve_anchor(pos, transform, snapped_ring);
                 match *active_tool {
                     ToolKind::Cursor => {
@@ -806,10 +864,12 @@ fn handle_plot_mouse(
         }
     }
 
-    // Cursor feedback for drawings when using the Cursor tool
+    // Cursor feedback for drawings & draggable order lines when using the Cursor tool
     if *active_tool == ToolKind::Cursor && plot_resp.hovered() {
         if state.dragging.is_some() {
             plot_resp.ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if state.dragging_order.is_some() {
+            plot_resp.ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
         } else if let Some(pos) = pointer_pos {
             if let Some((id, part)) = hit_test_topmost(drawings, symbol, tf, pos, transform) {
                 let is_selected = state.selected_id == Some(id);
@@ -823,6 +883,9 @@ fn handle_plot_mouse(
                 } else {
                     plot_resp.ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
+            } else if hit_test_order_line(symbol, open_orders, pos, plot_rect, transform).is_some()
+            {
+                plot_resp.ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
             }
         }
     }
@@ -852,7 +915,9 @@ fn handle_plot_mouse(
                     }
                 }
                 if state.dragging.is_none() {
-                    if let Some(ord) = hit_test_order_line(symbol, open_orders, pos, transform) {
+                    if let Some(ord) =
+                        hit_test_order_line(symbol, open_orders, pos, plot_rect, transform)
+                    {
                         state.dragging_order = Some((ord.clone(), ord.display_price()));
                     }
                 }
@@ -880,7 +945,9 @@ fn handle_plot_mouse(
                 };
                 let mut updated = drag.initial.clone();
                 match drag.part {
-                    HitPart::Handle(idx) => updated.move_handle(idx, anchor, shift_held),
+                    HitPart::Handle(idx) => {
+                        updated.move_handle(idx, anchor, shift_held, transform.viewport.log_scale)
+                    }
                     HitPart::Body => updated.translate(
                         anchor.ts_ms - drag.start_anchor.ts_ms,
                         drag.start_anchor.price,
@@ -961,17 +1028,27 @@ fn hit_test_trade_buttons(
     transform: &ChartTransform,
 ) -> Option<ChartTradeAction> {
     if let Some(p) = positions.iter().find(|p| {
-        p.symbol.eq_ignore_ascii_case(symbol)
-            && position_close_btn_rect(plot_rect, transform.price_to_y(p.entry_price)).contains(pos)
+        if !p.symbol.eq_ignore_ascii_case(symbol) || p.entry_price <= 0.0 {
+            return false;
+        }
+        let y = transform.price_to_y(p.entry_price);
+        y >= plot_rect.top()
+            && y <= plot_rect.bottom()
+            && position_close_btn_rect(plot_rect, y).contains(pos)
     }) {
         return Some(ChartTradeAction::ClosePosition(p.clone()));
     }
     open_orders
         .iter()
         .find(|o| {
-            o.symbol.eq_ignore_ascii_case(symbol)
-                && order_cancel_btn_rect(plot_rect, transform.price_to_y(o.display_price()))
-                    .contains(pos)
+            let price = o.display_price();
+            if !o.symbol.eq_ignore_ascii_case(symbol) || price <= 0.0 {
+                return false;
+            }
+            let y = transform.price_to_y(price);
+            y >= plot_rect.top()
+                && y <= plot_rect.bottom()
+                && order_cancel_btn_rect(plot_rect, y).contains(pos)
         })
         .map(|o| ChartTradeAction::CancelOrder(o.clone()))
 }
@@ -980,13 +1057,21 @@ fn hit_test_order_line(
     symbol: &str,
     open_orders: &[OpenOrder],
     pos: Pos2,
+    plot_rect: Rect,
     transform: &ChartTransform,
 ) -> Option<OpenOrder> {
     open_orders
         .iter()
         .find(|o| {
-            o.symbol.eq_ignore_ascii_case(symbol)
-                && (pos.y - transform.price_to_y(o.display_price())).abs() <= 6.5
+            let price = o.display_price();
+            if !o.symbol.eq_ignore_ascii_case(symbol) || price <= 0.0 {
+                return false;
+            }
+            let y = transform.price_to_y(price);
+            y >= plot_rect.top()
+                && y <= plot_rect.bottom()
+                && !order_cancel_btn_rect(plot_rect, y).contains(pos)
+                && (pos.y - y).abs() <= 6.5
         })
         .cloned()
 }

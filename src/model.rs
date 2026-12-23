@@ -106,6 +106,8 @@ pub enum MarketEvent {
         request_id: u64,
         candles: Vec<Candle>,
         prepend: bool,
+        is_backfill: bool,
+        reached_end: bool,
     },
     CandleUpdate {
         request_id: u64,
@@ -121,6 +123,7 @@ pub enum MarketEvent {
 #[serde(default)]
 pub struct AppConfig {
     pub symbol: String,
+    pub watchlist: Vec<String>,
     pub timeframe: Timeframe,
     pub proxy_url: String,
     pub log_scale: bool,
@@ -141,6 +144,7 @@ impl Default for AppConfig {
             .unwrap_or_default();
         Self {
             symbol: "BTCUSDT".to_string(),
+            watchlist: vec!["BTCUSDT".to_string(), "ETHUSDT".to_string()],
             timeframe: Timeframe::M15,
             proxy_url,
             log_scale: false,
@@ -279,6 +283,12 @@ pub fn merge_older_candles(candles: &mut Vec<Candle>, older: Vec<Candle>) {
     *candles = merged;
 }
 
+pub fn merge_recent_candles(candles: &mut Vec<Candle>, recent: Vec<Candle>) {
+    for c in recent {
+        upsert_candle(candles, c);
+    }
+}
+
 pub fn format_price(price: f64) -> String {
     let abs = price.abs();
     if abs >= 10_000.0 {
@@ -340,6 +350,15 @@ mod tests {
         assert_eq!(candles.len(), 4);
         assert_eq!(candles[0].open_time, 1000);
         assert_eq!(candles[3].open_time, 4000);
+
+        merge_recent_candles(
+            &mut candles,
+            vec![make_candle(4000, 106.0), make_candle(5000, 108.0)],
+        );
+        assert_eq!(candles.len(), 5);
+        assert_eq!(candles[0].open_time, 1000);
+        assert!((candles[3].close - 106.0).abs() < 1e-9);
+        assert_eq!(candles[4].open_time, 5000);
     }
 
     #[test]
@@ -356,6 +375,7 @@ mod tests {
         let old_json = r#"{"symbol":"ETHUSDT","timeframe":"H1","proxy_url":"","log_scale":true,"magnet_enabled":false,"default_risk_usdt":50.0}"#;
         let cfg: AppConfig = serde_json::from_str(old_json).expect("should deserialize old config");
         assert_eq!(cfg.symbol, "ETHUSDT");
+        assert_eq!(cfg.watchlist, vec!["BTCUSDT", "ETHUSDT"]);
         assert_eq!(cfg.theme, ThemeMode::Dark);
         assert_eq!(cfg.candle_style, CandleStyle::Solid);
 

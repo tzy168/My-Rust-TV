@@ -5,11 +5,12 @@ use crate::binance::{
     build_http_client, connect_ws_via_http_proxy, normalize_proxy, REST_BASE, WS_BASE,
 };
 use chrono::Utc;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use reqwest::Method;
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::str::FromStr;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -18,6 +19,11 @@ use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
+
+const NOT_CONNECTED_MSG: &str = "请先在「设置 → 实盘 API 与风控」中配置并连接币安密钥";
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const USER_WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+const USER_WS_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 const KEYRING_SERVICE: &str = "My-Rust-TV";
 const KEYRING_API_KEY: &str = "binance_api_key";
@@ -131,15 +137,25 @@ fn with_auth_write(auth: &RwLock<TradingAuthState>, f: impl FnOnce(&mut TradingA
     f(&mut guard);
 }
 
-fn send_action(tx: &Sender<TradeEvent>, ctx: &egui::Context, ok: bool, message: String) {
-    if !ok {
-        crate::log_warn!("交易操作失败: {message}");
-    }
-    let _ = tx.send(TradeEvent::ActionResult { ok, message });
+fn send_event(tx: &Sender<(u64, TradeEvent)>, session_id: u64, ev: TradeEvent, ctx: &egui::Context) {
+    let _ = tx.send((session_id, ev));
     ctx.request_repaint();
 }
 
-async fn sync_server_time(client: &reqwest::Client) -> i64 {
+fn send_action(
+    tx: &Sender<(u64, TradeEvent)>,
+    session_id: u64,
+    ctx: &egui::Context,
+    ok: bool,
+    message: String,
+) {
+    if !ok {
+        crate::log_warn!("交易操作失败: {message}");
+    }
+    send_event(tx, session_id, TradeEvent::ActionResult { ok, message }, ctx);
+}
+
+pub(crate) async fn sync_server_time(client: &reqwest::Client) -> i64 {
     let url = format!("{REST_BASE}/fapi/v1/time");
     if let Ok(resp) = client.get(&url).send().await {
         if let Ok(text) = resp.text().await {
@@ -178,19 +194,29 @@ async fn fetch_account_snapshot(
 
 async fn refresh_snapshot(
     client: &reqwest::Client,
-    st: &TradingAuthState,
-    tx: &Sender<TradeEvent>,
+    auth: &Arc<RwLock<TradingAuthState>>,
+    tx: &Sender<(u64, TradeEvent)>,
+    session_id: u64,
     ctx: &egui::Context,
 ) {
-    match fetch_account_snapshot(client, st).await {
+    let st = read_auth(auth);
+    if st.api_key.is_empty() {
+        return;
+    }
+    match fetch_account_snapshot(client, &st).await {
         Ok((balances, positions, orders, hedge_mode)) => {
-            let _ = tx.send(TradeEvent::Snapshot {
-                balances,
-                positions,
-                orders,
-                hedge_mode,
-            });
-            ctx.request_repaint();
+            with_auth_write(auth, |s| s.hedge_mode = hedge_mode);
+            send_event(
+                tx,
+                session_id,
+                TradeEvent::Snapshot {
+                    balances,
+                    positions,
+                    orders,
+                    hedge_mode,
+                },
+                ctx,
+            );
         }
         Err(e) => crate::log_warn!("刷新账户快照失败: {e}"),
     }
@@ -214,58 +240,77 @@ async fn create_listen_key(client: &reqwest::Client, api_key: &str) -> Result<St
         .ok_or_else(|| "listenKey 字段缺失".to_string())
 }
 
-async fn keepalive_listen_key(client: &reqwest::Client, api_key: &str) {
-    if let Err(e) = client
+async fn keepalive_listen_key(client: &reqwest::Client, api_key: &str) -> Result<(), String> {
+    let resp = client
         .put(format!("{REST_BASE}/fapi/v1/listenKey"))
         .header("X-MBX-APIKEY", api_key)
         .send()
         .await
-    {
-        crate::log_warn!("listenKey 保活失败: {e}");
+        .map_err(|e| format!("listenKey 保活请求失败: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("listenKey 保活失败 ({status}): {body}"));
     }
+    Ok(())
 }
 
 async fn read_user_ws<S>(
     mut ws: WebSocketStream<S>,
     client: &reqwest::Client,
     auth: &Arc<RwLock<TradingAuthState>>,
-    tx: &Sender<TradeEvent>,
+    tx: &Sender<(u64, TradeEvent)>,
+    session_id: u64,
     ctx: &egui::Context,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let _ = tx.send(TradeEvent::Status(TradeConnectionStatus::Synced));
-    ctx.request_repaint();
+    send_event(tx, session_id, TradeEvent::Status(TradeConnectionStatus::Synced), ctx);
 
     let mut keepalive = tokio::time::interval(Duration::from_secs(30 * 60));
     keepalive.tick().await;
+    let mut ping_iv = tokio::time::interval(USER_WS_PING_INTERVAL);
+    ping_iv.tick().await;
+    let mut last_rx = tokio::time::Instant::now();
 
     loop {
         tokio::select! {
             _ = keepalive.tick() => {
                 let api_key = read_auth(auth).api_key;
-                keepalive_listen_key(client, &api_key).await;
+                keepalive_listen_key(client, &api_key).await?;
+            }
+            _ = ping_iv.tick() => {
+                if last_rx.elapsed() >= USER_WS_IDLE_TIMEOUT {
+                    return Err("账户 WebSocket 心跳超时".to_string());
+                }
+                if let Err(e) = ws.send(Message::Ping(Vec::new())).await {
+                    return Err(format!("发送账户 WS 心跳失败: {e}"));
+                }
             }
             msg = ws.next() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
+                        last_rx = tokio::time::Instant::now();
                         if let Some(delta) = parse_user_ws_message(&text) {
                             match delta {
                                 UserWsDelta::OrderUpdate { order, is_open, need_position_refresh } => {
-                                    let _ = tx.send(TradeEvent::OrderUpdated { order, is_open });
-                                    ctx.request_repaint();
+                                    send_event(tx, session_id, TradeEvent::OrderUpdated { order, is_open }, ctx);
                                     if need_position_refresh {
-                                        let st = read_auth(auth);
-                                        refresh_snapshot(client, &st, tx, ctx).await;
+                                        refresh_snapshot(client, auth, tx, session_id, ctx).await;
                                     }
                                 }
-                                UserWsDelta::AccountUpdate => {
-                                    let st = read_auth(auth);
-                                    refresh_snapshot(client, &st, tx, ctx).await;
+                                UserWsDelta::AccountUpdate | UserWsDelta::AccountConfigUpdate => {
+                                    refresh_snapshot(client, auth, tx, session_id, ctx).await;
+                                }
+                                UserWsDelta::ListenKeyExpired => {
+                                    return Err("listenKey 已过期，正在重建连接".to_string());
                                 }
                             }
                         }
+                    }
+                    Some(Ok(Message::Pong(_) | Message::Ping(_))) => {
+                        last_rx = tokio::time::Instant::now();
                     }
                     Some(Ok(Message::Close(_))) => return Err("账户 WebSocket 已关闭".to_string()),
                     Some(Err(e)) => return Err(format!("账户 WebSocket 读取错误: {e}")),
@@ -279,10 +324,11 @@ where
 
 pub struct TradingService {
     rt: Handle,
-    tx: Sender<TradeEvent>,
-    rx: Receiver<TradeEvent>,
+    tx: Sender<(u64, TradeEvent)>,
+    rx: Receiver<(u64, TradeEvent)>,
     sync_task: Option<JoinHandle<()>>,
     auth: Arc<RwLock<TradingAuthState>>,
+    session_id: u64,
 }
 
 impl TradingService {
@@ -294,25 +340,33 @@ impl TradingService {
             rx,
             sync_task: None,
             auth: Arc::new(RwLock::new(TradingAuthState::default())),
+            session_id: 0,
         }
     }
 
     pub fn try_recv(&self) -> Option<TradeEvent> {
-        self.rx.try_recv().ok()
+        while let Ok((sid, ev)) = self.rx.try_recv() {
+            if sid == self.session_id {
+                return Some(ev);
+            }
+        }
+        None
     }
 
     pub fn disconnect(&mut self) {
         if let Some(h) = self.sync_task.take() {
             h.abort();
         }
+        self.session_id += 1;
         with_auth_write(&self.auth, |st| {
             st.api_key.clear();
             st.api_secret.clear();
             st.client = None;
         });
-        let _ = self
-            .tx
-            .send(TradeEvent::Status(TradeConnectionStatus::Disconnected));
+        let _ = self.tx.send((
+            self.session_id,
+            TradeEvent::Status(TradeConnectionStatus::Disconnected),
+        ));
     }
 
     pub fn connect(
@@ -325,6 +379,8 @@ impl TradingService {
         if let Some(h) = self.sync_task.take() {
             h.abort();
         }
+        self.session_id += 1;
+        let sid = self.session_id;
         with_auth_write(&self.auth, |st| {
             st.api_key = api_key.trim().to_string();
             st.api_secret = api_secret.trim().to_string();
@@ -333,66 +389,72 @@ impl TradingService {
         });
         let tx = self.tx.clone();
         let auth = self.auth.clone();
-        let _ = tx.send(TradeEvent::Status(TradeConnectionStatus::Connecting));
-        ctx.request_repaint();
+        send_event(&tx, sid, TradeEvent::Status(TradeConnectionStatus::Connecting), &ctx);
 
         let handle = self.rt.spawn(async move {
             let client = match build_http_client(&proxy_url) {
                 Ok(c) => c,
                 Err(e) => {
                     crate::log_warn!("实盘 HTTP 客户端初始化失败: {e}");
-                    let _ = tx.send(TradeEvent::Status(TradeConnectionStatus::Error(e)));
-                    ctx.request_repaint();
+                    send_event(&tx, sid, TradeEvent::Status(TradeConnectionStatus::Error(e)), &ctx);
                     return;
                 }
             };
             with_auth_write(&auth, |st| st.client = Some(client.clone()));
 
-            let (offset, filters_opt) = tokio::join!(sync_server_time(&client), async {
-                let resp = client
-                    .get(format!("{REST_BASE}/fapi/v1/exchangeInfo"))
-                    .send()
-                    .await
-                    .ok()?;
-                let body = resp.text().await.ok()?;
-                parse_exchange_info(&body).ok()
-            });
-            with_auth_write(&auth, |st| {
-                st.time_offset_ms = offset;
-                if let Some(filters) = filters_opt {
-                    st.filters = Arc::new(filters);
-                }
-            });
-
-            let st = read_auth(&auth);
-            match fetch_account_snapshot(&client, &st).await {
-                Ok((balances, positions, orders, hedge_mode)) => {
-                    with_auth_write(&auth, |s| s.hedge_mode = hedge_mode);
-                    let _ = tx.send(TradeEvent::Snapshot {
-                        balances,
-                        positions,
-                        orders,
-                        hedge_mode,
-                    });
-                    ctx.request_repaint();
-                }
-                Err(e) => {
-                    crate::log_warn!("拉取初始账户快照失败: {e}");
-                    let _ = tx.send(TradeEvent::Status(TradeConnectionStatus::Error(e)));
-                    ctx.request_repaint();
-                    return;
-                }
-            }
-
             let mut backoff_secs = 2u64;
             loop {
+                let need_filters = read_auth(&auth).filters.is_empty();
+                let (offset, filters_opt) = tokio::join!(sync_server_time(&client), async {
+                    if !need_filters {
+                        return None;
+                    }
+                    let resp = client
+                        .get(format!("{REST_BASE}/fapi/v1/exchangeInfo"))
+                        .send()
+                        .await
+                        .ok()?;
+                    let body = resp.text().await.ok()?;
+                    parse_exchange_info(&body).ok()
+                });
+                with_auth_write(&auth, |st| {
+                    st.time_offset_ms = offset;
+                    if let Some(filters) = filters_opt {
+                        st.filters = Arc::new(filters);
+                    }
+                });
+
+                let st = read_auth(&auth);
+                match fetch_account_snapshot(&client, &st).await {
+                    Ok((balances, positions, orders, hedge_mode)) => {
+                        with_auth_write(&auth, |s| s.hedge_mode = hedge_mode);
+                        send_event(
+                            &tx,
+                            sid,
+                            TradeEvent::Snapshot {
+                                balances,
+                                positions,
+                                orders,
+                                hedge_mode,
+                            },
+                            &ctx,
+                        );
+                    }
+                    Err(e) => {
+                        crate::log_warn!("拉取账户快照失败: {e}");
+                        send_event(&tx, sid, TradeEvent::Status(TradeConnectionStatus::Error(e)), &ctx);
+                        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                        backoff_secs = (backoff_secs * 2).min(15);
+                        continue;
+                    }
+                }
+
                 let api_key = read_auth(&auth).api_key;
                 let listen_key = match create_listen_key(&client, &api_key).await {
                     Ok(lk) => lk,
                     Err(e) => {
                         crate::log_warn!("创建 listenKey 失败: {e}");
-                        let _ = tx.send(TradeEvent::Status(TradeConnectionStatus::Error(e)));
-                        ctx.request_repaint();
+                        send_event(&tx, sid, TradeEvent::Status(TradeConnectionStatus::Error(e)), &ctx);
                         tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
                         backoff_secs = (backoff_secs * 2).min(15);
                         continue;
@@ -403,23 +465,28 @@ impl TradingService {
                     match connect_ws_via_http_proxy(&ws_url, &proxy).await {
                         Ok(ws) => {
                             backoff_secs = 2;
-                            read_user_ws(ws, &client, &auth, &tx, &ctx).await
+                            read_user_ws(ws, &client, &auth, &tx, sid, &ctx).await
                         }
                         Err(e) => Err(e),
                     }
                 } else {
-                    match tokio_tungstenite::connect_async(&ws_url).await {
-                        Ok((ws, _)) => {
+                    match tokio::time::timeout(
+                        WS_CONNECT_TIMEOUT,
+                        tokio_tungstenite::connect_async(&ws_url),
+                    )
+                    .await
+                    {
+                        Ok(Ok((ws, _))) => {
                             backoff_secs = 2;
-                            read_user_ws(ws, &client, &auth, &tx, &ctx).await
+                            read_user_ws(ws, &client, &auth, &tx, sid, &ctx).await
                         }
-                        Err(e) => Err(format!("连接账户 WebSocket 失败: {e}")),
+                        Ok(Err(e)) => Err(format!("连接账户 WebSocket 失败: {e}")),
+                        Err(_) => Err("连接账户 WebSocket 超时".to_string()),
                     }
                 };
                 if let Err(e) = res {
                     crate::log_warn!("账户 WS 断开: {e}");
-                    let _ = tx.send(TradeEvent::Status(TradeConnectionStatus::Error(e)));
-                    ctx.request_repaint();
+                    send_event(&tx, sid, TradeEvent::Status(TradeConnectionStatus::Error(e)), &ctx);
                 }
                 tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
                 backoff_secs = (backoff_secs * 2).min(15);
@@ -435,79 +502,93 @@ impl TradingService {
         max_notional: f64,
         ctx: egui::Context,
     ) {
-        let (tx, auth) = (self.tx.clone(), self.auth.clone());
+        let (tx, auth, sid) = (self.tx.clone(), self.auth.clone(), self.session_id);
         self.rt.spawn(async move {
             let st = read_auth(&auth);
             if st.api_key.is_empty() {
-                send_action(
-                    &tx,
-                    &ctx,
-                    false,
-                    "请先在右上角「API」中配置并连接币安密钥".to_string(),
-                );
-                return;
+                return send_action(&tx, sid, &ctx, false, NOT_CONNECTED_MSG.to_string());
             }
             if let Err(e) = check_notional_limit(req.qty, ref_price, max_notional, req.reduce_only)
             {
-                send_action(&tx, &ctx, false, e);
-                return;
+                return send_action(&tx, sid, &ctx, false, e);
             }
             let client = match st.http_client() {
                 Ok(c) => c,
-                Err(e) => return send_action(&tx, &ctx, false, e),
+                Err(e) => return send_action(&tx, sid, &ctx, false, e),
             };
             let filter = st.filters.get(&req.symbol.to_uppercase());
             let (params, qty_str) = match build_order_query_params(&req, filter, st.hedge_mode) {
                 Ok(p) => p,
-                Err(e) => return send_action(&tx, &ctx, false, e),
+                Err(e) => return send_action(&tx, sid, &ctx, false, e),
             };
+            if let Ok(aligned_qty) = Decimal::from_str(&qty_str) {
+                if let Err(e) = check_min_notional(aligned_qty, ref_price, filter, req.reduce_only)
+                {
+                    return send_action(&tx, sid, &ctx, false, e);
+                }
+            }
             match st
                 .signed_request(&client, Method::POST, "/fapi/v1/order", &params)
                 .await
             {
-                Ok(_) => {
+                Ok(body) => {
+                    let order_status = serde_json::from_str::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|v| v.get("status")?.as_str().map(str::to_string))
+                        .unwrap_or_default();
+                    let has_brackets = req.stop_loss.is_some() || req.take_profit.is_some();
+                    let filled_now =
+                        req.order_type == OrderType::Market || order_status == "FILLED";
                     let mut note = format!("已提交 {} {} {}", req.symbol, req.side.cn(), qty_str);
-                    for (price_opt, is_tp, label) in [
-                        (req.stop_loss, false, "止损"),
-                        (req.take_profit, true, "止盈"),
-                    ] {
-                        if let Some(trigger) = price_opt {
-                            match build_bracket_params(
-                                &req.symbol,
-                                req.side,
-                                &qty_str,
-                                trigger,
-                                is_tp,
-                                filter,
-                                st.hedge_mode,
-                            ) {
-                                Ok(p) => match st
-                                    .signed_request(&client, Method::POST, "/fapi/v1/order", &p)
-                                    .await
-                                {
-                                    Ok(_) => note.push_str(&format!(" + {label}单")),
-                                    Err(e) => note.push_str(&format!(" ({label}失败: {e})")),
-                                },
-                                Err(e) => note.push_str(&format!(" ({label}无效: {e})")),
+
+                    if has_brackets && !filled_now {
+                        note.push_str("（限价挂单尚未成交，为防无仓拒单/孤儿单，未自动预挂止盈止损）");
+                    } else {
+                        for (price_opt, is_tp, label) in [
+                            (req.stop_loss, false, "止损"),
+                            (req.take_profit, true, "止盈"),
+                        ] {
+                            if let Some(trigger) = price_opt {
+                                match build_bracket_params(
+                                    &req.symbol,
+                                    req.side,
+                                    &qty_str,
+                                    trigger,
+                                    is_tp,
+                                    filter,
+                                    st.hedge_mode,
+                                ) {
+                                    Ok(p) => match st
+                                        .signed_request(&client, Method::POST, "/fapi/v1/order", &p)
+                                        .await
+                                    {
+                                        Ok(_) => note.push_str(&format!(" + {label}单")),
+                                        Err(e) => note.push_str(&format!(" ({label}失败: {e})")),
+                                    },
+                                    Err(e) => note.push_str(&format!(" ({label}无效: {e})")),
+                                }
                             }
                         }
                     }
                     crate::log_info!("{note}");
-                    send_action(&tx, &ctx, true, note);
-                    refresh_snapshot(&client, &st, &tx, &ctx).await;
+                    send_action(&tx, sid, &ctx, true, note);
+                    refresh_snapshot(&client, &auth, &tx, sid, &ctx).await;
                 }
-                Err(e) => send_action(&tx, &ctx, false, format!("下单失败: {e}")),
+                Err(e) => send_action(&tx, sid, &ctx, false, format!("下单失败: {e}")),
             }
         });
     }
 
     pub fn cancel_order(&self, symbol: String, order_id: i64, ctx: egui::Context) {
-        let (tx, auth) = (self.tx.clone(), self.auth.clone());
+        let (tx, auth, sid) = (self.tx.clone(), self.auth.clone(), self.session_id);
         self.rt.spawn(async move {
             let st = read_auth(&auth);
+            if st.api_key.is_empty() {
+                return send_action(&tx, sid, &ctx, false, NOT_CONNECTED_MSG.to_string());
+            }
             let client = match st.http_client() {
                 Ok(c) => c,
-                Err(e) => return send_action(&tx, &ctx, false, format!("撤单失败: {e}")),
+                Err(e) => return send_action(&tx, sid, &ctx, false, format!("撤单失败: {e}")),
             };
             let params = [
                 ("symbol".to_string(), symbol.to_uppercase()),
@@ -518,34 +599,42 @@ impl TradingService {
                 .await
             {
                 Ok(_) => {
-                    send_action(&tx, &ctx, true, format!("已撤单 #{order_id}"));
-                    refresh_snapshot(&client, &st, &tx, &ctx).await;
+                    send_action(&tx, sid, &ctx, true, format!("已撤单 #{order_id}"));
+                    refresh_snapshot(&client, &auth, &tx, sid, &ctx).await;
                 }
-                Err(e) => send_action(&tx, &ctx, false, format!("撤单失败: {e}")),
+                Err(e) => send_action(&tx, sid, &ctx, false, format!("撤单失败: {e}")),
             }
         });
     }
 
     pub fn modify_order_price(&self, order: OpenOrder, new_price: f64, ctx: egui::Context) {
-        let (tx, auth) = (self.tx.clone(), self.auth.clone());
+        let (tx, auth, sid) = (self.tx.clone(), self.auth.clone(), self.session_id);
         self.rt.spawn(async move {
             let st = read_auth(&auth);
+            if st.api_key.is_empty() {
+                return send_action(&tx, sid, &ctx, false, NOT_CONNECTED_MSG.to_string());
+            }
             let client = match st.http_client() {
                 Ok(c) => c,
-                Err(e) => return send_action(&tx, &ctx, false, format!("改价失败: {e}")),
+                Err(e) => return send_action(&tx, sid, &ctx, false, format!("改价失败: {e}")),
             };
             let filter = st.filters.get(&order.symbol.to_uppercase());
+            let tick = filter.map(|f| f.tick_size);
             let raw_p = match f64_to_decimal(new_price) {
                 Ok(p) => p,
-                Err(e) => return send_action(&tx, &ctx, false, format!("改价失败: {e}")),
+                Err(e) => return send_action(&tx, sid, &ctx, false, format!("改价失败: {e}")),
             };
-            let price_str = format_decimal_clean(align_opt(raw_p, filter.map(|f| f.tick_size)));
-            let qty_str = format_decimal_clean(align_opt(
-                f64_to_decimal(order.orig_qty).unwrap_or(Decimal::ONE),
-                filter.map(|f| f.step_size),
-            ));
+            let price_dec = align_opt(raw_p, tick);
+            if price_dec <= Decimal::ZERO {
+                return send_action(&tx, sid, &ctx, false, "改价失败: 价格必须大于 0".to_string());
+            }
+            let price_str = format_decimal_clean(price_dec);
 
             if order.order_type == "LIMIT" {
+                let qty_str = format_decimal_clean(align_opt(
+                    f64_to_decimal(order.orig_qty).unwrap_or(Decimal::ONE),
+                    filter.map(|f| f.step_size),
+                ));
                 let params = [
                     ("symbol".to_string(), order.symbol.clone()),
                     ("orderId".to_string(), order.order_id.to_string()),
@@ -558,51 +647,107 @@ impl TradingService {
                     .await
                 {
                     Ok(_) => {
-                        send_action(&tx, &ctx, true, format!("已改价至 {price_str}"));
-                        refresh_snapshot(&client, &st, &tx, &ctx).await;
+                        send_action(&tx, sid, &ctx, true, format!("已改价至 {price_str}"));
+                        refresh_snapshot(&client, &auth, &tx, sid, &ctx).await;
                     }
-                    Err(e) => send_action(&tx, &ctx, false, format!("改价失败: {e}")),
+                    Err(e) => send_action(&tx, sid, &ctx, false, format!("改价失败: {e}")),
+                }
+                return;
+            }
+
+            let is_stop_market = matches!(
+                order.order_type.as_str(),
+                "STOP_MARKET" | "TAKE_PROFIT_MARKET"
+            );
+            let is_stop_limit = matches!(order.order_type.as_str(), "STOP" | "TAKE_PROFIT");
+            if !is_stop_market && !is_stop_limit {
+                return send_action(
+                    &tx,
+                    sid,
+                    &ctx,
+                    false,
+                    format!("暂不支持拖拽修改 {} 类型订单", order.order_type),
+                );
+            }
+
+            let working_type = if order.working_type.is_empty() {
+                "CONTRACT_PRICE".to_string()
+            } else {
+                order.working_type.clone()
+            };
+            let mut new_params = vec![
+                ("symbol".to_string(), order.symbol.clone()),
+                ("side".to_string(), order.side.clone()),
+                ("type".to_string(), order.order_type.clone()),
+                ("workingType".to_string(), working_type),
+            ];
+            if is_stop_limit {
+                let offset = if order.price > 0.0 && order.stop_price > 0.0 {
+                    order.stop_price - order.price
+                } else {
+                    0.0
+                };
+                let new_stop = (new_price + offset).max(1e-9);
+                let stop_dec = align_opt(f64_to_decimal(new_stop).unwrap_or(price_dec), tick);
+                new_params.push(("price".to_string(), price_str.clone()));
+                new_params.push(("stopPrice".to_string(), format_decimal_clean(stop_dec)));
+                new_params.push(("timeInForce".to_string(), "GTC".to_string()));
+            } else {
+                new_params.push(("stopPrice".to_string(), price_str.clone()));
+            }
+
+            if order.close_position {
+                new_params.push(("closePosition".to_string(), "true".to_string()));
+                if st.hedge_mode {
+                    new_params.push(("positionSide".to_string(), order.position_side.clone()));
                 }
             } else {
-                // Cancel + recreate for STOP_MARKET / TAKE_PROFIT_MARKET
-                let cancel_params = [
-                    ("symbol".to_string(), order.symbol.clone()),
-                    ("orderId".to_string(), order.order_id.to_string()),
-                ];
-                if let Err(e) = st
-                    .signed_request(&client, Method::DELETE, "/fapi/v1/order", &cancel_params)
-                    .await
-                {
-                    send_action(&tx, &ctx, false, format!("改价(撤旧单)失败: {e}"));
-                    return;
+                let rem = order.remaining_qty();
+                let qty_dec = align_opt(
+                    f64_to_decimal(rem).unwrap_or(Decimal::ZERO),
+                    filter.map(|f| f.step_size),
+                );
+                if qty_dec <= Decimal::ZERO {
+                    return send_action(
+                        &tx,
+                        sid,
+                        &ctx,
+                        false,
+                        "改价失败: 原订单剩余数量为 0".to_string(),
+                    );
                 }
-                let mut new_params = vec![
-                    ("symbol".to_string(), order.symbol.clone()),
-                    ("side".to_string(), order.side.clone()),
-                    ("type".to_string(), order.order_type.clone()),
-                    ("quantity".to_string(), qty_str),
-                    ("stopPrice".to_string(), price_str.clone()),
-                    ("workingType".to_string(), "CONTRACT_PRICE".to_string()),
-                ];
+                new_params.push(("quantity".to_string(), format_decimal_clean(qty_dec)));
                 if st.hedge_mode {
                     new_params.push(("positionSide".to_string(), order.position_side.clone()));
                 } else if order.reduce_only {
                     new_params.push(("reduceOnly".to_string(), "true".to_string()));
                 }
-                match st
-                    .signed_request(&client, Method::POST, "/fapi/v1/order", &new_params)
-                    .await
-                {
-                    Ok(_) => send_action(&tx, &ctx, true, format!("已改价至 {price_str}")),
-                    Err(e) => send_action(
-                        &tx,
-                        &ctx,
-                        false,
-                        format!("警告：原条件单已撤销，但新单提交失败（请立即检查止损/止盈）: {e}"),
-                    ),
-                }
-                refresh_snapshot(&client, &st, &tx, &ctx).await;
             }
+
+            let cancel_params = [
+                ("symbol".to_string(), order.symbol.clone()),
+                ("orderId".to_string(), order.order_id.to_string()),
+            ];
+            if let Err(e) = st
+                .signed_request(&client, Method::DELETE, "/fapi/v1/order", &cancel_params)
+                .await
+            {
+                return send_action(&tx, sid, &ctx, false, format!("改价(撤旧单)失败: {e}"));
+            }
+            match st
+                .signed_request(&client, Method::POST, "/fapi/v1/order", &new_params)
+                .await
+            {
+                Ok(_) => send_action(&tx, sid, &ctx, true, format!("已改价至 {price_str}")),
+                Err(e) => send_action(
+                    &tx,
+                    sid,
+                    &ctx,
+                    false,
+                    format!("警告：原条件单已撤销，但新单提交失败（请立即检查止损/止盈）: {e}"),
+                ),
+            }
+            refresh_snapshot(&client, &auth, &tx, sid, &ctx).await;
         });
     }
 
@@ -628,12 +773,15 @@ impl TradingService {
     }
 
     pub fn set_leverage(&self, symbol: String, leverage: u32, ctx: egui::Context) {
-        let (tx, auth) = (self.tx.clone(), self.auth.clone());
+        let (tx, auth, sid) = (self.tx.clone(), self.auth.clone(), self.session_id);
         self.rt.spawn(async move {
             let st = read_auth(&auth);
+            if st.api_key.is_empty() {
+                return send_action(&tx, sid, &ctx, false, NOT_CONNECTED_MSG.to_string());
+            }
             let client = match st.http_client() {
                 Ok(c) => c,
-                Err(e) => return send_action(&tx, &ctx, false, format!("调整杠杆失败: {e}")),
+                Err(e) => return send_action(&tx, sid, &ctx, false, format!("调整杠杆失败: {e}")),
             };
             let params = [
                 ("symbol".to_string(), symbol.to_uppercase()),
@@ -643,13 +791,17 @@ impl TradingService {
                 .signed_request(&client, Method::POST, "/fapi/v1/leverage", &params)
                 .await
             {
-                Ok(_) => send_action(
-                    &tx,
-                    &ctx,
-                    true,
-                    format!("{symbol} 杠杆已调整为 {leverage}x"),
-                ),
-                Err(e) => send_action(&tx, &ctx, false, format!("调整杠杆失败: {e}")),
+                Ok(_) => {
+                    send_action(
+                        &tx,
+                        sid,
+                        &ctx,
+                        true,
+                        format!("{symbol} 杠杆已调整为 {leverage}x"),
+                    );
+                    refresh_snapshot(&client, &auth, &tx, sid, &ctx).await;
+                }
+                Err(e) => send_action(&tx, sid, &ctx, false, format!("调整杠杆失败: {e}")),
             }
         });
     }

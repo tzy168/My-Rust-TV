@@ -2,8 +2,8 @@ use crate::binance::BinanceFeed;
 use crate::chart::{render_chart, ChartInteractionState, ChartTradeAction};
 use crate::drawing::{DrawingStore, ToolKind};
 use crate::model::{
-    app_data_dir, load_json, merge_older_candles, save_json, upsert_candle, AppConfig, Candle,
-    ConnectionStatus, MarketEvent, Timeframe,
+    app_data_dir, load_json, merge_older_candles, merge_recent_candles, save_json, upsert_candle,
+    AppConfig, Candle, ConnectionStatus, MarketEvent, Timeframe,
 };
 use crate::theme::{
     accent_button, apply_egui_theme, draw_candles_icon, draw_chevron_down, draw_close_icon,
@@ -26,17 +26,27 @@ use egui::{Color32, Frame, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-const PRESET_SYMBOLS: [(&str, &str); 8] = [
-    ("BTCUSDT", "比特币 · 永续合约"),
-    ("ETHUSDT", "以太坊 · 永续合约"),
-    ("SOLUSDT", "Solana · 永续合约"),
-    ("BNBUSDT", "BNB · 永续合约"),
-    ("DOGEUSDT", "Dogecoin · 永续合约"),
-    ("XRPUSDT", "Ripple · 永续合约"),
-    ("SUIUSDT", "Sui · 永续合约"),
-    ("AVAXUSDT", "Avalanche · 永续合约"),
-];
 const TOAST_TTL: Duration = Duration::from_secs(4);
+const DRAWINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+
+fn symbol_desc(sym: &str) -> &'static str {
+    match sym {
+        "BTCUSDT" => "比特币 · 永续合约",
+        "ETHUSDT" => "以太坊 · 永续合约",
+        _ => "永续合约",
+    }
+}
+
+fn normalize_symbol_input(raw: &str) -> Option<String> {
+    let mut sym = raw.trim().to_uppercase();
+    if sym.is_empty() {
+        return None;
+    }
+    if !sym.ends_with("USDT") && !sym.ends_with("USDC") {
+        sym.push_str("USDT");
+    }
+    Some(sym)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SettingsTab {
@@ -75,8 +85,17 @@ pub struct MyRustTvApp {
     api_modal: ApiModalState,
     pending_confirm: Option<PendingTradeConfirm>,
     toast: Option<(bool, String, Instant)>,
+    drawings_save_deadline: Option<Instant>,
     initialized: bool,
     need_reset_view: bool,
+}
+
+impl Drop for MyRustTvApp {
+    fn drop(&mut self) {
+        if self.drawings_save_deadline.take().is_some() {
+            self.drawings.save(&self.drawings_path);
+        }
+    }
 }
 
 impl MyRustTvApp {
@@ -84,7 +103,10 @@ impl MyRustTvApp {
         let data_dir = app_data_dir();
         let config_path = data_dir.join("config.json");
         let drawings_path = data_dir.join("drawings.json");
-        let config: AppConfig = load_json(&config_path).unwrap_or_default();
+        let mut config: AppConfig = load_json(&config_path).unwrap_or_default();
+        if config.watchlist.is_empty() {
+            config.watchlist = vec!["BTCUSDT".to_string(), "ETHUSDT".to_string()];
+        }
         let drawings = DrawingStore::load(&drawings_path);
         let symbol_input = config.symbol.clone();
         let proxy_input = config.proxy_url.clone();
@@ -124,6 +146,7 @@ impl MyRustTvApp {
             api_modal: ApiModalState::default(),
             pending_confirm: None,
             toast: None,
+            drawings_save_deadline: None,
             initialized: false,
             need_reset_view: true,
         }
@@ -133,15 +156,33 @@ impl MyRustTvApp {
         let _ = save_json(&self.config_path, &self.config);
     }
 
+    fn schedule_drawings_save(&mut self) {
+        self.drawings_save_deadline = Some(Instant::now() + DRAWINGS_SAVE_DEBOUNCE);
+    }
+
+    fn flush_drawings_save_if_due(&mut self, ctx: &egui::Context) {
+        if let Some(deadline) = self.drawings_save_deadline {
+            let now = Instant::now();
+            if now >= deadline {
+                self.drawings_save_deadline = None;
+                self.drawings.save(&self.drawings_path);
+            } else {
+                ctx.request_repaint_after(deadline - now);
+            }
+        }
+    }
+
     fn set_toast(&mut self, ok: bool, msg: String) {
         self.toast = Some((ok, msg, Instant::now()));
     }
 
-    fn switch_feed(&mut self, ctx: &egui::Context) {
+    fn switch_feed(&mut self, ctx: &egui::Context, symbol_changed: bool) {
         self.candles.clear();
         self.need_reset_view = true;
-        self.chart_state.selected_id = None;
-        self.chart_state.edit_popup_id = None;
+        self.chart_state.reset_transient();
+        if symbol_changed {
+            self.ticket.clear_for_symbol_switch();
+        }
         self.feed.subscribe(
             self.config.symbol.clone(),
             self.config.timeframe,
@@ -149,6 +190,27 @@ impl MyRustTvApp {
             ctx.clone(),
         );
         self.save_config();
+    }
+
+    fn update_live_position_pnl(&mut self, last_price: f64) {
+        if !last_price.is_finite() || last_price <= 0.0 {
+            return;
+        }
+        let mut total_delta = 0.0;
+        for pos in &mut self.positions {
+            if pos.symbol.eq_ignore_ascii_case(&self.config.symbol) {
+                let old_pnl = pos.unrealized_pnl;
+                let new_pnl = (last_price - pos.entry_price) * pos.position_amt;
+                pos.mark_price = last_price;
+                pos.unrealized_pnl = new_pnl;
+                total_delta += new_pnl - old_pnl;
+            }
+        }
+        if total_delta != 0.0 {
+            if let Some(usdt) = self.balances.iter_mut().find(|b| b.asset == "USDT") {
+                usdt.unrealized_pnl += total_delta;
+            }
+        }
     }
 
     fn execute_confirmed(&mut self, item: PendingTradeConfirm, ctx: &egui::Context) {
@@ -191,17 +253,39 @@ impl MyRustTvApp {
                     request_id,
                     candles,
                     prepend,
+                    is_backfill,
+                    reached_end,
                 } if request_id == active_id => {
                     if prepend {
                         self.feed.loading_older = false;
+                        if reached_end {
+                            self.feed.no_more_older = true;
+                        }
                         merge_older_candles(&mut self.candles, candles);
+                    } else if is_backfill {
+                        merge_recent_candles(&mut self.candles, candles);
+                        candle_updated = true;
                     } else {
                         self.candles = candles;
                         self.need_reset_view = true;
                     }
                 }
                 MarketEvent::CandleUpdate { request_id, candle } if request_id == active_id => {
+                    let prev_last_ts = self.candles.last().map(|c| c.open_time);
+                    let close_price = candle.close;
+                    let new_open_ts = candle.open_time;
                     upsert_candle(&mut self.candles, candle);
+                    if let Some(prev_ts) = prev_last_ts {
+                        if new_open_ts > prev_ts
+                            && (prev_ts as f64) >= self.viewport.t_min
+                            && (prev_ts as f64) <= self.viewport.t_max
+                        {
+                            let dt = (new_open_ts - prev_ts) as f64;
+                            self.viewport.t_min += dt;
+                            self.viewport.t_max += dt;
+                        }
+                    }
+                    self.update_live_position_pnl(close_price);
                     candle_updated = true;
                 }
                 MarketEvent::Status { request_id, status } if request_id == active_id => {
@@ -338,7 +422,7 @@ impl MyRustTvApp {
                         let selected = self.config.timeframe == tf;
                         if pill_button(ui, tf.as_str(), selected, palette).clicked() && !selected {
                             self.config.timeframe = tf;
-                            self.switch_feed(ctx);
+                            self.switch_feed(ctx, false);
                         }
                     }
                     let (mrect, mresp) = ui.allocate_exact_size(
@@ -393,7 +477,7 @@ impl MyRustTvApp {
                                 let selected = self.config.timeframe == tf;
                                 if ui.selectable_label(selected, tf.as_str()).clicked() {
                                     self.config.timeframe = tf;
-                                    self.switch_feed(ctx);
+                                    self.switch_feed(ctx, false);
                                 }
                             }
                         },
@@ -569,7 +653,7 @@ impl MyRustTvApp {
                             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
                         if st_resp.on_hover_text(tip).clicked() {
-                            self.switch_feed(ctx);
+                            self.switch_feed(ctx, false);
                         }
 
                         // Subtle indicator dot when API is synced
@@ -616,6 +700,8 @@ impl MyRustTvApp {
         }
         let mut close = false;
         let mut chosen: Option<String> = None;
+        let mut add_to_watchlist: Option<String> = None;
+        let mut remove_from_watchlist: Option<String> = None;
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             close = true;
@@ -699,11 +785,7 @@ impl MyRustTvApp {
                                 self.focus_symbol_input = false;
                             }
                             if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                let mut sym = self.symbol_input.trim().to_uppercase();
-                                if !sym.is_empty() {
-                                    if !sym.ends_with("USDT") && !sym.ends_with("USDC") {
-                                        sym.push_str("USDT");
-                                    }
+                                if let Some(sym) = normalize_symbol_input(&self.symbol_input) {
                                     chosen = Some(sym);
                                 }
                             }
@@ -713,8 +795,17 @@ impl MyRustTvApp {
                 let (hdiv, _) = ui.allocate_exact_size(Vec2::new(sym_w, 1.0), Sense::hover());
                 ui.painter().rect_filled(hdiv, 0.0, palette.border);
 
-                // Filtered preset list
+                // Filtered watchlist + quick add
                 let query = self.symbol_input.trim().to_uppercase();
+                let preview = normalize_symbol_input(&self.symbol_input);
+                let can_add = preview.as_ref().is_some_and(|p| {
+                    !self
+                        .config
+                        .watchlist
+                        .iter()
+                        .any(|w| w.eq_ignore_ascii_case(p))
+                });
+                let can_remove = self.config.watchlist.len() > 1;
                 Frame::none()
                     .inner_margin(Margin::symmetric(8.0, 8.0))
                     .show(ui, |ui| {
@@ -725,88 +816,182 @@ impl MyRustTvApp {
                                 .max_height(sym_h - 108.0)
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            let mut matched_any = false;
-                            for (sym, desc) in PRESET_SYMBOLS {
-                                if !query.is_empty() && !sym.contains(&query) && !desc.to_uppercase().contains(&query) {
-                                    continue;
-                                }
-                                matched_any = true;
-                                let is_cur = self.config.symbol.eq_ignore_ascii_case(sym);
-                                let (rr, rresp) = ui.allocate_exact_size(
-                                    Vec2::new(ui.available_width(), 38.0),
-                                    Sense::click(),
-                                );
-                                if ui.is_rect_visible(rr) {
-                                    let bg = if is_cur {
-                                        palette.active_fill
-                                    } else if rresp.hovered() {
-                                        palette.hover_bg
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    };
-                                    if bg != Color32::TRANSPARENT {
-                                        ui.painter().rect_filled(rr, Rounding::same(4.0), bg);
-                                    }
-                                    ui.painter().text(
-                                        Pos2::new(rr.left() + 12.0, rr.center().y),
-                                        egui::Align2::LEFT_CENTER,
-                                        sym,
-                                        egui::FontId::monospace(13.0),
-                                        if is_cur {
-                                            palette.active_text
-                                        } else {
-                                            palette.text_primary
-                                        },
-                                    );
-                                    ui.painter().text(
-                                        Pos2::new(rr.left() + 112.0, rr.center().y),
-                                        egui::Align2::LEFT_CENTER,
-                                        desc,
-                                        egui::FontId::proportional(11.5),
-                                        palette.text_secondary,
-                                    );
-                                    ui.painter().text(
-                                        Pos2::new(rr.right() - 12.0, rr.center().y),
-                                        egui::Align2::RIGHT_CENTER,
-                                        "BINANCE",
-                                        egui::FontId::proportional(10.0),
-                                        palette.text_muted,
-                                    );
-                                }
-                                if rresp.hovered() {
-                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                if rresp.clicked() {
-                                    chosen = Some(sym.to_string());
-                                }
-                            }
+                                    ui.spacing_mut().item_spacing.y = 2.0;
 
-                            if !matched_any && !query.is_empty() {
-                                let preview = if !query.ends_with("USDT") && !query.ends_with("USDC") {
-                                    format!("{query}USDT")
-                                } else {
-                                    query.clone()
-                                };
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    ui.add_space(8.0);
-                                    ui.label(
-                                        RichText::new(format!("按回车直接打开：{preview}"))
-                                            .size(12.0)
-                                            .color(palette.text_secondary),
-                                    );
+                                    if can_add {
+                                        if let Some(ref sym) = preview {
+                                            Frame::none()
+                                                .fill(palette.surface_bg)
+                                                .stroke(Stroke::new(1.0_f32, palette.border))
+                                                .rounding(Rounding::same(5.0))
+                                                .inner_margin(Margin::symmetric(10.0, 7.0))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(sym)
+                                                                .monospace()
+                                                                .strong()
+                                                                .size(12.5)
+                                                                .color(palette.text_primary),
+                                                        );
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                                if accent_button(
+                                                                    ui,
+                                                                    "+ 加入自选",
+                                                                    82.0,
+                                                                    24.0,
+                                                                    palette,
+                                                                )
+                                                                .clicked()
+                                                                {
+                                                                    add_to_watchlist =
+                                                                        Some(sym.clone());
+                                                                    chosen = Some(sym.clone());
+                                                                }
+                                                                if ghost_button(
+                                                                    ui,
+                                                                    "打开",
+                                                                    52.0,
+                                                                    24.0,
+                                                                    palette,
+                                                                )
+                                                                .clicked()
+                                                                {
+                                                                    chosen = Some(sym.clone());
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                });
+                                            ui.add_space(4.0);
+                                        }
+                                    }
+
+                                    for sym in &self.config.watchlist {
+                                        let desc = symbol_desc(sym);
+                                        if !query.is_empty()
+                                            && !sym.contains(&query)
+                                            && !desc.to_uppercase().contains(&query)
+                                        {
+                                            continue;
+                                        }
+                                        let is_cur = self.config.symbol.eq_ignore_ascii_case(sym);
+                                        let row_w = ui.available_width();
+                                        let (rr, rresp) = ui.allocate_exact_size(
+                                            Vec2::new(row_w, 38.0),
+                                            Sense::click(),
+                                        );
+                                        let del_rect = Rect::from_center_size(
+                                            Pos2::new(rr.right() - 18.0, rr.center().y),
+                                            Vec2::splat(20.0),
+                                        );
+                                        let hover_del = can_remove
+                                            && rresp
+                                                .hover_pos()
+                                                .is_some_and(|p| del_rect.contains(p));
+                                        if ui.is_rect_visible(rr) {
+                                            let bg = if is_cur {
+                                                palette.active_fill
+                                            } else if rresp.hovered() {
+                                                palette.hover_bg
+                                            } else {
+                                                Color32::TRANSPARENT
+                                            };
+                                            if bg != Color32::TRANSPARENT {
+                                                ui.painter().rect_filled(
+                                                    rr,
+                                                    Rounding::same(4.0),
+                                                    bg,
+                                                );
+                                            }
+                                            ui.painter().text(
+                                                Pos2::new(rr.left() + 12.0, rr.center().y),
+                                                egui::Align2::LEFT_CENTER,
+                                                sym,
+                                                egui::FontId::monospace(13.0),
+                                                if is_cur {
+                                                    palette.active_text
+                                                } else {
+                                                    palette.text_primary
+                                                },
+                                            );
+                                            ui.painter().text(
+                                                Pos2::new(rr.left() + 112.0, rr.center().y),
+                                                egui::Align2::LEFT_CENTER,
+                                                desc,
+                                                egui::FontId::proportional(11.5),
+                                                palette.text_secondary,
+                                            );
+                                            let tag_x = if can_remove {
+                                                rr.right() - 34.0
+                                            } else {
+                                                rr.right() - 12.0
+                                            };
+                                            ui.painter().text(
+                                                Pos2::new(tag_x, rr.center().y),
+                                                egui::Align2::RIGHT_CENTER,
+                                                "BINANCE",
+                                                egui::FontId::proportional(10.0),
+                                                palette.text_muted,
+                                            );
+                                            if can_remove {
+                                                draw_close_icon(
+                                                    ui.painter(),
+                                                    del_rect.shrink(4.0),
+                                                    if hover_del {
+                                                        palette.bear
+                                                    } else {
+                                                        palette.text_muted
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        if rresp.hovered() {
+                                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if rresp.clicked() {
+                                            if can_remove
+                                                && rresp
+                                                    .interact_pointer_pos()
+                                                    .is_some_and(|p| del_rect.contains(p))
+                                            {
+                                                remove_from_watchlist = Some(sym.clone());
+                                            } else {
+                                                chosen = Some(sym.clone());
+                                            }
+                                        }
+                                    }
                                 });
-                            }
                         });
                     });
-                });
             });
 
+        if let Some(sym) = add_to_watchlist {
+            if !self
+                .config
+                .watchlist
+                .iter()
+                .any(|w| w.eq_ignore_ascii_case(&sym))
+            {
+                self.config.watchlist.push(sym);
+                self.save_config();
+            }
+        }
+        if let Some(sym) = remove_from_watchlist {
+            self.config
+                .watchlist
+                .retain(|w| !w.eq_ignore_ascii_case(&sym));
+            self.save_config();
+        }
         if let Some(sym) = chosen {
             if sym != self.config.symbol {
                 self.config.symbol = sym.clone();
-                self.switch_feed(ctx);
+                self.switch_feed(ctx, true);
             }
             self.symbol_input = sym;
             close = true;
@@ -1088,8 +1273,17 @@ impl MyRustTvApp {
                                                             )
                                                             .changed()
                                                             && self.viewport.auto_fit_y
+                                                            && !self.candles.is_empty()
                                                         {
-                                                            self.need_reset_view = true;
+                                                            let mut tf = ChartTransform::new(
+                                                                Rect::from_min_size(
+                                                                    Pos2::ZERO,
+                                                                    Vec2::new(1000.0, 600.0),
+                                                                ),
+                                                                self.viewport,
+                                                            );
+                                                            tf.fit_y_to_candles(&self.candles);
+                                                            self.viewport = tf.viewport;
                                                         }
                                                         if ui
                                                             .checkbox(
@@ -1189,7 +1383,7 @@ impl MyRustTvApp {
                                                             {
                                                                 self.config.proxy_url =
                                                                     self.proxy_input.trim().to_string();
-                                                                self.switch_feed(ctx);
+                                                                self.switch_feed(ctx, false);
                                                                 if let Some((k, s)) = load_credentials() {
                                                                     self.trading.connect(
                                                                         k,
@@ -1204,7 +1398,15 @@ impl MyRustTvApp {
                                                             {
                                                                 self.proxy_input.clear();
                                                                 self.config.proxy_url.clear();
-                                                                self.switch_feed(ctx);
+                                                                self.switch_feed(ctx, false);
+                                                                if let Some((k, s)) = load_credentials() {
+                                                                    self.trading.connect(
+                                                                        k,
+                                                                        s,
+                                                                        self.config.proxy_url.clone(),
+                                                                        ctx.clone(),
+                                                                    );
+                                                                }
                                                                 self.set_toast(true, "已清空代理并尝试直连".into());
                                                             }
                                                         });
@@ -1284,6 +1486,7 @@ impl MyRustTvApp {
                         .clicked()
                         {
                             self.active_tool = tool;
+                            self.chart_state.cancel_placing();
                         }
                     }
 
@@ -1404,6 +1607,7 @@ impl MyRustTvApp {
             &self.config.symbol,
             last_price,
             &self.balances,
+            &self.positions,
             self.hedge_mode,
             &self.trade_status,
             &mut self.ticket,
@@ -1436,7 +1640,7 @@ impl MyRustTvApp {
                     if sym != self.config.symbol {
                         self.config.symbol = sym.clone();
                         self.symbol_input = sym;
-                        self.switch_feed(ctx);
+                        self.switch_feed(ctx, true);
                     }
                 }
                 DrawerAction::ClosePosition(pos) => {
@@ -1478,33 +1682,43 @@ impl MyRustTvApp {
             ApiModalAction::SaveAndConnect {
                 api_key,
                 api_secret,
-            } => match save_credentials(&api_key, &api_secret) {
-                Ok(()) => {
-                    self.api_modal.status_msg.clear();
-                    self.show_settings_modal = false;
-                    self.trading.connect(
-                        api_key,
-                        api_secret,
-                        self.config.proxy_url.clone(),
-                        ctx.clone(),
-                    );
-                    self.set_toast(
-                        true,
-                        if cfg!(target_os = "macos") {
-                            "密钥已存入 macOS 钥匙串，正在同步账户...".into()
-                        } else {
-                            "密钥已存入 Windows 凭据管理器，正在同步账户...".into()
-                        },
-                    );
+            } => {
+                let effective_secret = if api_secret.trim().is_empty() {
+                    load_credentials().map(|(_, s)| s).unwrap_or_default()
+                } else {
+                    api_secret
+                };
+                match save_credentials(&api_key, &effective_secret) {
+                    Ok(()) => {
+                        self.api_modal.has_saved_secret = true;
+                        self.api_modal.api_secret_input.clear();
+                        self.api_modal.status_msg.clear();
+                        self.show_settings_modal = false;
+                        self.trading.connect(
+                            api_key,
+                            effective_secret,
+                            self.config.proxy_url.clone(),
+                            ctx.clone(),
+                        );
+                        self.set_toast(
+                            true,
+                            if cfg!(target_os = "macos") {
+                                "密钥已存入 macOS 钥匙串，正在同步账户...".into()
+                            } else {
+                                "密钥已存入 Windows 凭据管理器，正在同步账户...".into()
+                            },
+                        );
+                    }
+                    Err(e) => self.api_modal.status_msg = e,
                 }
-                Err(e) => self.api_modal.status_msg = e,
-            },
+            }
             ApiModalAction::Disconnect | ApiModalAction::ClearSaved => {
                 let clearing = matches!(act, ApiModalAction::ClearSaved);
                 if clearing {
                     let _ = delete_credentials();
                     self.api_modal.api_key_input.clear();
                     self.api_modal.api_secret_input.clear();
+                    self.api_modal.has_saved_secret = false;
                 }
                 self.trading.disconnect();
                 self.balances.clear();
@@ -1532,9 +1746,10 @@ impl eframe::App for MyRustTvApp {
         }
         if !self.initialized {
             self.initialized = true;
-            self.switch_feed(ctx);
+            self.switch_feed(ctx, false);
             if let Some((k, s)) = load_credentials() {
                 self.api_modal.api_key_input = k.clone();
+                self.api_modal.has_saved_secret = true;
                 self.trading
                     .connect(k, s, self.config.proxy_url.clone(), ctx.clone());
             }
@@ -1561,6 +1776,7 @@ impl eframe::App for MyRustTvApp {
 
         self.poll_market_events();
         self.poll_trade_events();
+        self.flush_drawings_save_if_due(ctx);
 
         if let Some((_, _, t)) = &self.toast {
             let elapsed = t.elapsed();
@@ -1587,6 +1803,9 @@ impl eframe::App for MyRustTvApp {
                     self.need_reset_view = false;
                 }
 
+                let block_shortcuts = self.show_symbol_modal
+                    || self.show_settings_modal
+                    || self.pending_confirm.is_some();
                 let out = render_chart(
                     ui,
                     &self.config.symbol,
@@ -1599,6 +1818,8 @@ impl eframe::App for MyRustTvApp {
                     self.config.candle_style,
                     &palette,
                     &self.status,
+                    self.feed.server_time_offset_ms(),
+                    block_shortcuts,
                     &self.positions,
                     &self.open_orders,
                     &mut self.drawings,
@@ -1606,7 +1827,7 @@ impl eframe::App for MyRustTvApp {
                 );
 
                 if out.drawings_dirty {
-                    self.drawings.save(&self.drawings_path);
+                    self.schedule_drawings_save();
                 }
                 if out.config_dirty {
                     self.config.log_scale = self.viewport.log_scale;
@@ -1638,12 +1859,14 @@ impl eframe::App for MyRustTvApp {
                             );
                         }
                         ChartTradeAction::OrderFromPositionBox {
+                            is_long,
                             entry_price,
                             stop_price,
                             target_price,
                             qty,
                         } => {
                             self.ticket.prefill_from_box(
+                                is_long,
                                 entry_price,
                                 stop_price,
                                 target_price,

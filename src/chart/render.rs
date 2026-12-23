@@ -327,17 +327,22 @@ pub fn draw_single_drawing(
             extend_right,
         } => {
             let a = transform.data_to_screen(start.ts_ms, start.price);
-            let mut b = transform.data_to_screen(end.ts_ms, end.price);
+            let b = transform.data_to_screen(end.ts_ms, end.price);
+            let (draw_a, mut draw_b) = if *extend_right && b.x < a.x {
+                (b, a)
+            } else {
+                (a, b)
+            };
             if *extend_right {
-                let dir = b - a;
+                let dir = draw_b - draw_a;
                 if dir.x > 1e-3 {
-                    let t = (plot_rect.right() - a.x) / dir.x;
+                    let t = (plot_rect.right() - draw_a.x) / dir.x;
                     if t > 1.0 {
-                        b = a + dir * t;
+                        draw_b = draw_a + dir * t;
                     }
                 }
             }
-            draw_styled_line(plot_painter, a, b, stroke, d.style.dashed);
+            draw_styled_line(plot_painter, draw_a, draw_b, stroke, d.style.dashed);
             if !d.note.is_empty() {
                 plot_painter.text(
                     Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5 - 6.0),
@@ -401,21 +406,37 @@ pub fn draw_single_drawing(
             let y_tp = transform.price_to_y(*target_price);
             let y_sl = transform.price_to_y(*stop_price);
 
-            let tp_rect = Rect::from_two_pos(Pos2::new(x0, y_entry), Pos2::new(x1, y_tp));
-            let sl_rect = Rect::from_two_pos(Pos2::new(x0, y_entry), Pos2::new(x1, y_sl));
+            let visible_bounds = plot_rect.expand(80.0);
+            let total_box = Rect::from_min_max(
+                Pos2::new(x0.min(x1), y_tp.min(y_sl).min(y_entry)),
+                Pos2::new(x0.max(x1), y_tp.max(y_sl).max(y_entry)),
+            );
+            if !total_box.intersects(visible_bounds) {
+                return;
+            }
+
+            let tp_rect = Rect::from_two_pos(Pos2::new(x0, y_entry), Pos2::new(x1, y_tp))
+                .intersect(visible_bounds);
+            let sl_rect = Rect::from_two_pos(Pos2::new(x0, y_entry), Pos2::new(x1, y_sl))
+                .intersect(visible_bounds);
 
             for (rect, col) in [(tp_rect, palette.bull), (sl_rect, palette.bear)] {
-                plot_painter.rect_filled(
-                    rect,
-                    0.0,
-                    Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 44),
-                );
-                plot_painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, col));
+                if rect.is_positive() {
+                    plot_painter.rect_filled(
+                        rect,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 44),
+                    );
+                    plot_painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, col));
+                }
             }
-            plot_painter.line_segment(
-                [Pos2::new(x0, y_entry), Pos2::new(x1, y_entry)],
-                Stroke::new(1.4_f32, palette.position_entry_line),
-            );
+            if let Some((ea, eb)) = clip_segment_to_rect(
+                Pos2::new(x0, y_entry),
+                Pos2::new(x1, y_entry),
+                visible_bounds,
+            ) {
+                plot_painter.line_segment([ea, eb], Stroke::new(1.4_f32, palette.position_entry_line));
+            }
 
             let m = calc_position_metrics(
                 *is_long,

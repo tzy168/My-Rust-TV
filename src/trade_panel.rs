@@ -37,6 +37,9 @@ pub struct OrderTicketState {
     pub sl_text: String,
     pub tp_text: String,
     pub reduce_only: bool,
+    pub hedge_close: bool,
+    pub box_hint_side: Option<bool>,
+    pub selected_leverage: Option<u32>,
     pub drawer_tab: DrawerTab,
 }
 
@@ -49,19 +52,32 @@ impl Default for OrderTicketState {
             sl_text: String::new(),
             tp_text: String::new(),
             reduce_only: false,
+            hedge_close: false,
+            box_hint_side: None,
+            selected_leverage: None,
             drawer_tab: DrawerTab::Positions,
         }
     }
 }
 
 impl OrderTicketState {
-    pub fn prefill_from_box(&mut self, entry: f64, stop: f64, target: f64, qty: f64) {
+    pub fn prefill_from_box(&mut self, is_long: bool, entry: f64, stop: f64, target: f64, qty: f64) {
         self.order_type = OrderType::Limit;
         self.price_text = format_price(entry);
         self.qty_text = format!("{qty:.4}");
         self.sl_text = format_price(stop);
         self.tp_text = format_price(target);
         self.reduce_only = false;
+        self.hedge_close = false;
+        self.box_hint_side = Some(is_long);
+    }
+
+    pub fn clear_for_symbol_switch(&mut self) {
+        self.price_text.clear();
+        self.sl_text.clear();
+        self.tp_text.clear();
+        self.box_hint_side = None;
+        self.selected_leverage = None;
     }
 }
 
@@ -69,6 +85,7 @@ impl OrderTicketState {
 pub struct ApiModalState {
     pub api_key_input: String,
     pub api_secret_input: String,
+    pub has_saved_secret: bool,
     pub status_msg: String,
 }
 
@@ -115,6 +132,7 @@ pub fn render_order_ticket(
     symbol: &str,
     last_price: Option<f64>,
     balances: &[AccountBalance],
+    positions: &[PositionInfo],
     hedge_mode: bool,
     trade_status: &TradeConnectionStatus,
     ticket: &mut OrderTicketState,
@@ -210,28 +228,50 @@ pub fn render_order_ticket(
             }
 
             // Segmented leverage row
+            let active_lev = positions
+                .iter()
+                .find(|p| p.symbol.eq_ignore_ascii_case(symbol))
+                .map(|p| p.leverage)
+                .or(ticket.selected_leverage);
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("杠杆").size(11.5).color(palette.text_secondary));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     for (lev, label) in [(50u32, "50x"), (20, "20x"), (10, "10x"), (5, "5x")] {
+                        let selected = active_lev == Some(lev);
                         let resp = ui.add_sized(
                             Vec2::new(40.0, 22.0),
                             egui::Button::new(
                                 RichText::new(label)
                                     .size(11.0)
                                     .monospace()
-                                    .color(palette.text_primary),
+                                    .color(if selected {
+                                        palette.active_text
+                                    } else {
+                                        palette.text_primary
+                                    }),
                             )
-                            .fill(palette.surface_bg)
-                            .stroke(Stroke::new(1.0_f32, palette.border))
+                            .fill(if selected {
+                                palette.active_fill
+                            } else {
+                                palette.surface_bg
+                            })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if selected {
+                                    palette.accent
+                                } else {
+                                    palette.border
+                                },
+                            ))
                             .rounding(Rounding::same(3.0)),
                         );
                         if resp.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
                         if resp.clicked() {
+                            ticket.selected_leverage = Some(lev);
                             action = Some(TicketAction::SetLeverage(lev));
                         }
                     }
@@ -310,9 +350,13 @@ pub fn render_order_ticket(
 
             ui.add_space(8.0);
             ui.label(
-                RichText::new("止盈 / 止损（可选）")
-                    .size(11.0)
-                    .color(palette.text_muted),
+                RichText::new(if ticket.order_type == OrderType::Market {
+                    "止盈 / 止损（可选）"
+                } else {
+                    "止盈 / 止损（仅立即成交时自动附挂）"
+                })
+                .size(11.0)
+                .color(palette.text_muted),
             );
             ui.add_space(3.0);
             tv_inline_number_field(
@@ -335,8 +379,15 @@ pub fn render_order_ticket(
                 palette,
             );
 
-            if !hedge_mode {
-                ui.add_space(8.0);
+            ui.add_space(8.0);
+            if hedge_mode {
+                ui.checkbox(
+                    &mut ticket.hedge_close,
+                    RichText::new("平仓模式（买=平空 / 卖=平多）")
+                        .size(11.5)
+                        .color(palette.text_secondary),
+                );
+            } else {
                 ui.checkbox(
                     &mut ticket.reduce_only,
                     RichText::new("只减仓 (Reduce Only)")
@@ -345,35 +396,57 @@ pub fn render_order_ticket(
                 );
             }
 
+            if let Some(is_long) = ticket.box_hint_side {
+                ui.add_space(6.0);
+                let (hint_txt, hint_col) = if is_long {
+                    ("已按「做多」仓位盒预填参数", palette.bull)
+                } else {
+                    ("已按「做空」仓位盒预填参数", palette.bear)
+                };
+                ui.label(RichText::new(hint_txt).size(11.0).color(hint_col));
+            }
+
             ui.add_space(12.0);
-            let can_submit = parsed_qty.is_some()
-                && (ticket.order_type == OrderType::Market || parsed_price.is_some());
+            let can_submit = parsed_qty.is_some() && parsed_price.is_some();
             let btn_w = (ui.available_width() - 6.0) * 0.5;
+            let (buy_label, sell_label) = if hedge_mode && ticket.hedge_close {
+                ("买入平空", "卖出平多")
+            } else {
+                ("买入 / 做多", "卖出 / 做空")
+            };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let buy_btn = ui.add_enabled(
                     can_submit,
                     egui::Button::new(
-                        RichText::new("买入 / 做多")
+                        RichText::new(buy_label)
                             .size(12.5)
                             .color(Color32::WHITE)
                             .strong(),
                     )
                     .fill(palette.bull)
-                    .stroke(Stroke::NONE)
+                    .stroke(if ticket.box_hint_side == Some(true) {
+                        Stroke::new(2.0_f32, Color32::WHITE)
+                    } else {
+                        Stroke::NONE
+                    })
                     .rounding(Rounding::same(4.0))
                     .min_size(Vec2::new(btn_w, 36.0)),
                 );
                 let sell_btn = ui.add_enabled(
                     can_submit,
                     egui::Button::new(
-                        RichText::new("卖出 / 做空")
+                        RichText::new(sell_label)
                             .size(12.5)
                             .color(Color32::WHITE)
                             .strong(),
                     )
                     .fill(palette.bear)
-                    .stroke(Stroke::NONE)
+                    .stroke(if ticket.box_hint_side == Some(false) {
+                        Stroke::new(2.0_f32, Color32::WHITE)
+                    } else {
+                        Stroke::NONE
+                    })
                     .rounding(Rounding::same(4.0))
                     .min_size(Vec2::new(btn_w, 36.0)),
                 );
@@ -388,6 +461,7 @@ pub fn render_order_ticket(
                     None
                 };
                 if let (Some(side), Some(qty)) = (chosen, parsed_qty) {
+                    let is_hedge_close = hedge_mode && ticket.hedge_close;
                     let req = PlaceOrderRequest {
                         symbol: symbol.to_uppercase(),
                         side,
@@ -398,10 +472,16 @@ pub fn render_order_ticket(
                             .flatten(),
                         stop_loss: parse_pos_f64(&ticket.sl_text),
                         take_profit: parse_pos_f64(&ticket.tp_text),
-                        reduce_only: !hedge_mode && ticket.reduce_only,
-                        position_side_override: None,
+                        reduce_only: if hedge_mode {
+                            is_hedge_close
+                        } else {
+                            ticket.reduce_only
+                        },
+                        position_side_override: is_hedge_close
+                            .then(|| side.opposite().hedge_position_side().to_string()),
                     };
                     let ref_p = parsed_price.or(last_price).unwrap_or(0.0);
+                    ticket.box_hint_side = None;
                     action = Some(TicketAction::Submit(req, ref_p));
                 }
             });
@@ -649,11 +729,16 @@ pub fn render_api_settings_content(
 
     ui.label(RichText::new("API Secret").size(11.5).color(palette.text_secondary));
     ui.add_space(2.0);
+    let secret_hint = if modal.has_saved_secret {
+        "已保存在本地凭据中（留空则沿用原 Secret）"
+    } else {
+        "粘贴 Binance API Secret"
+    };
     tv_input_field(
         ui,
         "settings_api_secret",
         &mut modal.api_secret_input,
-        "粘贴 Binance API Secret",
+        secret_hint,
         true,
         true,
         palette,

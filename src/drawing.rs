@@ -111,14 +111,17 @@ pub struct PositionMetrics {
 }
 
 pub fn calc_position_metrics(
-    _is_long: bool,
+    is_long: bool,
     entry: f64,
     stop: f64,
     target: f64,
     risk_usdt: f64,
 ) -> PositionMetrics {
-    let risk_dist = (entry - stop).abs();
-    let reward_dist = (target - entry).abs();
+    let (risk_dist, reward_dist) = if is_long {
+        ((entry - stop).max(0.0), (target - entry).max(0.0))
+    } else {
+        ((stop - entry).max(0.0), (entry - target).max(0.0))
+    };
     let entry_safe = entry.abs().max(1e-9);
     let stop_pct = (risk_dist / entry_safe) * 100.0;
     let target_pct = (reward_dist / entry_safe) * 100.0;
@@ -222,7 +225,12 @@ impl Drawing {
                 let a = transform.data_to_screen(start.ts_ms, start.price);
                 let b = transform.data_to_screen(end.ts_ms, end.price);
                 let dist = if *extend_right {
-                    point_to_ray_dist(pos, a, b)
+                    let (left, right) = if a.x <= b.x { (a, b) } else { (b, a) };
+                    if (right.x - left.x) > 1e-3 {
+                        point_to_ray_dist(pos, left, right)
+                    } else {
+                        point_to_segment_dist(pos, a, b)
+                    }
                 } else {
                     point_to_segment_dist(pos, a, b)
                 };
@@ -263,7 +271,13 @@ impl Drawing {
         None
     }
 
-    pub fn move_handle(&mut self, handle_idx: usize, anchor: Anchor, shift_held: bool) {
+    pub fn move_handle(
+        &mut self,
+        handle_idx: usize,
+        anchor: Anchor,
+        shift_held: bool,
+        log_scale: bool,
+    ) {
         match &mut self.kind {
             DrawingKind::HorizontalLine { price, start_ts_ms } => {
                 *price = anchor.price.max(1e-9);
@@ -290,6 +304,7 @@ impl Drawing {
                 _ => *end = anchor,
             },
             DrawingKind::PositionBox {
+                is_long,
                 entry,
                 stop_price,
                 target_price,
@@ -298,15 +313,37 @@ impl Drawing {
             } => match handle_idx {
                 0 => {
                     let dt = anchor.ts_ms - entry.ts_ms;
-                    let dp = anchor.price - entry.price;
+                    let old_entry = entry.price.max(1e-9);
+                    let new_entry = anchor.price.max(1e-9);
+                    let shift_p = |p: f64| -> f64 {
+                        if log_scale {
+                            (p * (new_entry / old_entry)).max(1e-9)
+                        } else {
+                            (p + (new_entry - old_entry)).max(1e-9)
+                        }
+                    };
                     entry.ts_ms = anchor.ts_ms;
-                    entry.price = anchor.price.max(1e-9);
+                    entry.price = new_entry;
                     *end_ts_ms += dt;
-                    *stop_price = (*stop_price + dp).max(1e-9);
-                    *target_price = (*target_price + dp).max(1e-9);
+                    *stop_price = shift_p(*stop_price);
+                    *target_price = shift_p(*target_price);
                 }
-                1 => *target_price = anchor.price.max(1e-9),
-                2 => *stop_price = anchor.price.max(1e-9),
+                1 => {
+                    let eps = (entry.price * 1e-6).max(1e-9);
+                    *target_price = if *is_long {
+                        anchor.price.max(entry.price + eps)
+                    } else {
+                        anchor.price.clamp(1e-9, (entry.price - eps).max(1e-9))
+                    };
+                }
+                2 => {
+                    let eps = (entry.price * 1e-6).max(1e-9);
+                    *stop_price = if *is_long {
+                        anchor.price.clamp(1e-9, (entry.price - eps).max(1e-9))
+                    } else {
+                        anchor.price.max(entry.price + eps)
+                    };
+                }
                 _ => *end_ts_ms = anchor.ts_ms,
             },
         }
@@ -552,6 +589,73 @@ mod tests {
         assert!((m.target_pct - 15.0).abs() < 1e-6);
         assert!((m.position_usdt - 2000.0).abs() < 1e-6);
         assert!((m.qty - 20.0).abs() < 1e-6);
+
+        let short_m = calc_position_metrics(false, 100.0, 105.0, 85.0, 100.0);
+        assert!((short_m.rr_ratio - 3.0).abs() < 1e-6);
+        // 反向价格不应算出正盈亏比
+        let inverted = calc_position_metrics(true, 100.0, 105.0, 90.0, 100.0);
+        assert_eq!(inverted.rr_ratio, 0.0);
+        assert_eq!(inverted.position_usdt, 0.0);
+    }
+
+    #[test]
+    fn test_position_box_handle_clamping_and_trendline_extend_right() {
+        let mut pos = Drawing {
+            id: 1,
+            symbol: "BTCUSDT".into(),
+            kind: DrawingKind::PositionBox {
+                is_long: true,
+                entry: Anchor {
+                    ts_ms: 1_500_000,
+                    price: 100.0,
+                },
+                stop_price: 95.0,
+                target_price: 110.0,
+                end_ts_ms: 1_600_000,
+                risk_usdt: 100.0,
+            },
+            style: DrawingStyle::default(),
+            visible_tfs: u16::MAX,
+            locked: false,
+            note: String::new(),
+        };
+        // 尝试把多单 TP 拖到入场下方、SL 拖到入场上方，均应被钳制
+        pos.move_handle(1, Anchor { ts_ms: 1_550_000, price: 80.0 }, false, false);
+        pos.move_handle(2, Anchor { ts_ms: 1_550_000, price: 120.0 }, false, false);
+        if let DrawingKind::PositionBox {
+            stop_price,
+            target_price,
+            ..
+        } = pos.kind
+        {
+            assert!(target_price > 100.0);
+            assert!(stop_price < 100.0);
+        }
+
+        // 从右往左画的趋势线开启 extend_right 时应向右延长而不是向左产生幽灵命中区
+        let tf = test_transform();
+        let tl = Drawing {
+            id: 2,
+            symbol: "BTCUSDT".into(),
+            kind: DrawingKind::TrendLine {
+                start: Anchor {
+                    ts_ms: 1_600_000,
+                    price: 150.0,
+                },
+                end: Anchor {
+                    ts_ms: 1_400_000,
+                    price: 150.0,
+                },
+                extend_right: true,
+            },
+            style: DrawingStyle::default(),
+            visible_tfs: u16::MAX,
+            locked: false,
+            note: String::new(),
+        };
+        let y = tf.price_to_y(150.0);
+        assert_eq!(tl.hit_test(Pos2::new(tf.time_to_x(1_800_000.0), y), &tf), Some(HitPart::Body));
+        assert_eq!(tl.hit_test(Pos2::new(tf.time_to_x(1_200_000.0), y), &tf), None);
     }
 
     #[test]

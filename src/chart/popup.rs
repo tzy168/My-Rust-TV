@@ -2,7 +2,6 @@ use crate::chart::ChartRenderOutput;
 use crate::drawing::{calc_position_metrics, DrawingKind, DrawingStore};
 use crate::model::Timeframe;
 use crate::theme::{accent_button, ghost_button, tv_input_field, ThemePalette};
-use chrono::Local;
 use egui::{Color32, Pos2, RichText, Rounding, Sense, Stroke, Vec2};
 
 use super::ChartTradeAction;
@@ -11,19 +10,28 @@ pub fn render_drawing_popup(
     ctx: &egui::Context,
     edit_id: u64,
     pos: Pos2,
+    default_ray_ts_ms: i64,
     drawings: &mut DrawingStore,
     palette: &ThemePalette,
     out: &mut ChartRenderOutput,
 ) -> bool {
     let mut close = false;
     let mut delete_now = false;
-    let Some(drawing) = drawings.get_mut(edit_id) else {
+    let mut changed = false;
+    let mut push_undo = false;
+    let Some(mut draft) = drawings.get(edit_id).cloned() else {
         return true;
     };
 
+    let screen = ctx.screen_rect();
+    let clamped_pos = Pos2::new(
+        pos.x.clamp(screen.left() + 8.0, (screen.right() - 270.0).max(screen.left() + 8.0)),
+        pos.y.clamp(screen.top() + 8.0, (screen.bottom() - 390.0).max(screen.top() + 8.0)),
+    );
+
     egui::Window::new(RichText::new("画线属性").size(13.0).strong())
         .id(egui::Id::new("drawing_props_window"))
-        .fixed_pos(pos)
+        .fixed_pos(clamped_pos)
         .default_width(250.0)
         .collapsible(false)
         .resizable(false)
@@ -42,7 +50,7 @@ pub fn render_drawing_popup(
                 ];
                 for c in PRESETS {
                     let c32 = Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
-                    let selected = drawing.style.color == c;
+                    let selected = draft.style.color == c;
                     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
                     ui.painter().rect_filled(rect.shrink(2.0), Rounding::same(3.0), c32);
                     if selected {
@@ -55,44 +63,52 @@ pub fn render_drawing_popup(
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
-                    if resp.clicked() {
-                        drawing.style.color = c;
-                        out.drawings_dirty = true;
+                    if resp.clicked() && draft.style.color != c {
+                        draft.style.color = c;
+                        push_undo = true;
+                        changed = true;
                     }
                 }
             });
 
-            if ui
-                .add(egui::Slider::new(&mut drawing.style.stroke_width, 1.0..=5.0).text("线宽"))
-                .changed()
-            {
-                out.drawings_dirty = true;
+            let width_resp =
+                ui.add(egui::Slider::new(&mut draft.style.stroke_width, 1.0..=5.0).text("线宽"));
+            if width_resp.drag_started() || width_resp.gained_focus() {
+                push_undo = true;
+            }
+            if width_resp.changed() {
+                changed = true;
             }
             ui.horizontal(|ui| {
-                if ui.checkbox(&mut drawing.style.dashed, "虚线").changed() {
-                    out.drawings_dirty = true;
+                if ui.checkbox(&mut draft.style.dashed, "虚线").changed() {
+                    push_undo = true;
+                    changed = true;
                 }
-                if ui.checkbox(&mut drawing.locked, "锁定位置").changed() {
-                    out.drawings_dirty = true;
+                if ui.checkbox(&mut draft.locked, "锁定位置").changed() {
+                    push_undo = true;
+                    changed = true;
                 }
             });
 
-            match &mut drawing.kind {
+            match &mut draft.kind {
                 DrawingKind::HorizontalLine { start_ts_ms, .. } => {
                     let mut is_ray = start_ts_ms.is_some();
                     if ui.checkbox(&mut is_ray, "向右射线").changed() {
-                        *start_ts_ms = is_ray.then(|| Local::now().timestamp_millis());
-                        out.drawings_dirty = true;
+                        *start_ts_ms = is_ray.then_some(default_ray_ts_ms);
+                        push_undo = true;
+                        changed = true;
                     }
                 }
                 DrawingKind::TrendLine { extend_right, .. } => {
                     if ui.checkbox(extend_right, "向右延长").changed() {
-                        out.drawings_dirty = true;
+                        push_undo = true;
+                        changed = true;
                     }
                 }
                 DrawingKind::Rectangle { show_midline, .. } => {
                     if ui.checkbox(show_midline, "显示 50% 中轴线").changed() {
-                        out.drawings_dirty = true;
+                        push_undo = true;
+                        changed = true;
                     }
                 }
                 DrawingKind::PositionBox {
@@ -109,15 +125,16 @@ pub fn render_drawing_popup(
                                 .size(12.0)
                                 .color(palette.text_secondary),
                         );
-                        if ui
-                            .add(
-                                egui::DragValue::new(risk_usdt)
-                                    .speed(5.0)
-                                    .range(1.0..=1_000_000.0),
-                            )
-                            .changed()
-                        {
-                            out.drawings_dirty = true;
+                        let risk_resp = ui.add(
+                            egui::DragValue::new(risk_usdt)
+                                .speed(5.0)
+                                .range(1.0..=1_000_000.0),
+                        );
+                        if risk_resp.drag_started() || risk_resp.gained_focus() {
+                            push_undo = true;
+                        }
+                        if risk_resp.changed() {
+                            changed = true;
                         }
                     });
                     if accent_button(ui, "按此仓位盒下单", ui.available_width(), 28.0, palette)
@@ -131,6 +148,7 @@ pub fn render_drawing_popup(
                             *risk_usdt,
                         );
                         out.trade_action = Some(ChartTradeAction::OrderFromPositionBox {
+                            is_long: *is_long,
                             entry_price: entry.price,
                             stop_price: *stop_price,
                             target_price: *target_price,
@@ -142,18 +160,20 @@ pub fn render_drawing_popup(
             }
 
             ui.label(RichText::new("备注").size(11.5).color(palette.text_secondary));
-            if tv_input_field(
+            let note_resp = tv_input_field(
                 ui,
                 "drawing_note_input",
-                &mut drawing.note,
+                &mut draft.note,
                 "输入画线备注…",
                 false,
                 false,
                 palette,
-            )
-            .changed()
-            {
-                out.drawings_dirty = true;
+            );
+            if note_resp.gained_focus() {
+                push_undo = true;
+            }
+            if note_resp.changed() {
+                changed = true;
             }
 
             ui.collapsing(
@@ -163,14 +183,15 @@ pub fn render_drawing_popup(
                 |ui| {
                     ui.horizontal_wrapped(|ui| {
                         for tf in Timeframe::ALL {
-                            let mut vis = (drawing.visible_tfs & tf.bit()) != 0;
+                            let mut vis = (draft.visible_tfs & tf.bit()) != 0;
                             if ui.checkbox(&mut vis, tf.as_str()).changed() {
                                 if vis {
-                                    drawing.visible_tfs |= tf.bit();
+                                    draft.visible_tfs |= tf.bit();
                                 } else {
-                                    drawing.visible_tfs &= !tf.bit();
+                                    draft.visible_tfs &= !tf.bit();
                                 }
-                                out.drawings_dirty = true;
+                                push_undo = true;
+                                changed = true;
                             }
                         }
                     });
@@ -203,8 +224,20 @@ pub fn render_drawing_popup(
             });
         });
 
-    if delete_now && drawings.remove(edit_id) {
-        out.drawings_dirty = true;
+    if delete_now {
+        if drawings.remove(edit_id) {
+            out.drawings_dirty = true;
+        }
+    } else if push_undo || changed {
+        if push_undo {
+            drawings.push_undo_snapshot();
+        }
+        if changed {
+            if let Some(d) = drawings.get_mut(edit_id) {
+                *d = draft;
+            }
+            out.drawings_dirty = true;
+        }
     }
     close
 }

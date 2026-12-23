@@ -1,7 +1,9 @@
 use crate::model::{Candle, ConnectionStatus, MarketEvent, Timeframe};
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -13,6 +15,9 @@ use url::Url;
 
 pub(crate) const REST_BASE: &str = "https://fapi.binance.com";
 pub(crate) const WS_BASE: &str = "wss://fstream.binance.com/ws";
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Deserialize)]
 struct WsKlineEvent<'a> {
@@ -103,10 +108,36 @@ pub(crate) fn build_http_client(proxy_url: &str) -> Result<reqwest::Client, Stri
         builder = builder.proxy(
             reqwest::Proxy::all(&proxy).map_err(|e| format!("代理地址无效 ({proxy}): {e}"))?,
         );
+    } else {
+        builder = builder.no_proxy();
     }
     builder
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 async fn fetch_klines(
@@ -155,23 +186,55 @@ where
     });
     ctx.request_repaint();
 
-    while let Some(msg) = ws.next().await {
-        match msg {
-            Ok(Message::Text(text)) => {
-                if let Some(candle) = parse_ws_kline(&text) {
-                    let _ = tx.send(MarketEvent::CandleUpdate { request_id, candle });
-                    ctx.request_repaint();
+    let mut ping_iv = tokio::time::interval(WS_PING_INTERVAL);
+    ping_iv.tick().await;
+    let mut last_rx = tokio::time::Instant::now();
+
+    loop {
+        tokio::select! {
+            _ = ping_iv.tick() => {
+                if last_rx.elapsed() >= WS_IDLE_TIMEOUT {
+                    return Err("WebSocket 心跳超时".to_string());
+                }
+                if let Err(e) = ws.send(Message::Ping(Vec::new())).await {
+                    return Err(format!("发送 WS 心跳失败: {e}"));
                 }
             }
-            Ok(Message::Close(_)) => return Err("WebSocket 连接已关闭".to_string()),
-            Err(e) => return Err(format!("WebSocket 读取错误: {e}")),
-            _ => {}
+            msg = ws.next() => {
+                match msg {
+                    Some(Ok(Message::Text(text))) => {
+                        last_rx = tokio::time::Instant::now();
+                        if let Some(candle) = parse_ws_kline(&text) {
+                            let _ = tx.send(MarketEvent::CandleUpdate { request_id, candle });
+                            ctx.request_repaint();
+                        }
+                    }
+                    Some(Ok(Message::Pong(_) | Message::Ping(_))) => {
+                        last_rx = tokio::time::Instant::now();
+                    }
+                    Some(Ok(Message::Close(_))) => return Err("WebSocket 连接已关闭".to_string()),
+                    Some(Err(e)) => return Err(format!("WebSocket 读取错误: {e}")),
+                    None => return Err("WebSocket 流结束".to_string()),
+                    _ => {}
+                }
+            }
         }
     }
-    Err("WebSocket 流结束".to_string())
 }
 
 pub(crate) async fn connect_ws_via_http_proxy(
+    ws_url: &str,
+    proxy_url: &str,
+) -> Result<WebSocketStream<tokio_native_tls::TlsStream<TcpStream>>, String> {
+    tokio::time::timeout(
+        WS_CONNECT_TIMEOUT,
+        connect_ws_via_http_proxy_inner(ws_url, proxy_url),
+    )
+    .await
+    .map_err(|_| "通过代理连接 WebSocket 超时".to_string())?
+}
+
+async fn connect_ws_via_http_proxy_inner(
     ws_url: &str,
     proxy_url: &str,
 ) -> Result<WebSocketStream<tokio_native_tls::TlsStream<TcpStream>>, String> {
@@ -187,8 +250,17 @@ pub(crate) async fn connect_ws_via_http_proxy(
         .await
         .map_err(|e| format!("连接代理 {proxy_host}:{proxy_port} 失败: {e}"))?;
 
+    let auth_header = if !proxy.username().is_empty() || proxy.password().is_some() {
+        let cred = format!("{}:{}", proxy.username(), proxy.password().unwrap_or(""));
+        format!(
+            "Proxy-Authorization: Basic {}\r\n",
+            encode_base64(cred.as_bytes())
+        )
+    } else {
+        String::new()
+    };
     let req = format!(
-        "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\nProxy-Connection: Keep-Alive\r\n\r\n"
+        "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n{auth_header}Proxy-Connection: Keep-Alive\r\n\r\n"
     );
     tcp.write_all(req.as_bytes())
         .await
@@ -236,8 +308,10 @@ pub struct BinanceFeed {
     cached_http: Option<(String, reqwest::Client)>,
     current_task: Option<JoinHandle<()>>,
     older_task: Option<JoinHandle<()>>,
+    server_time_offset_ms: Arc<AtomicI64>,
     request_id: u64,
     pub loading_older: bool,
+    pub no_more_older: bool,
 }
 
 impl BinanceFeed {
@@ -251,9 +325,15 @@ impl BinanceFeed {
             cached_http: None,
             current_task: None,
             older_task: None,
+            server_time_offset_ms: Arc::new(AtomicI64::new(0)),
             request_id: 0,
             loading_older: false,
+            no_more_older: false,
         }
+    }
+
+    pub fn server_time_offset_ms(&self) -> i64 {
+        self.server_time_offset_ms.load(Ordering::Relaxed)
     }
 
     fn http_client(&mut self, proxy_url: &str) -> Result<reqwest::Client, String> {
@@ -293,9 +373,11 @@ impl BinanceFeed {
             handle.abort();
         }
         self.loading_older = false;
+        self.no_more_older = false;
         self.request_id += 1;
         let req_id = self.request_id;
         let tx = self.tx.clone();
+        let time_offset = self.server_time_offset_ms.clone();
 
         let client = match self.http_client(&proxy_url) {
             Ok(c) => c,
@@ -317,29 +399,51 @@ impl BinanceFeed {
         ctx.request_repaint();
 
         let handle = self.rt.spawn(async move {
-            match fetch_klines(&client, &symbol, tf, 500, None).await {
-                Ok(candles) => {
-                    let _ = tx.send(MarketEvent::HistoryLoaded {
-                        request_id: req_id,
-                        candles,
-                        prepend: false,
-                    });
-                    ctx.request_repaint();
-                }
-                Err(err) => {
-                    crate::log_warn!("拉取初始 K 线失败 ({symbol} {}): {err}", tf.as_str());
-                    let _ = tx.send(MarketEvent::Status {
-                        request_id: req_id,
-                        status: ConnectionStatus::Error(err),
-                    });
-                    ctx.request_repaint();
-                }
-            }
-
             let ws_url = format!("{WS_BASE}/{}@kline_{}", symbol.to_lowercase(), tf.as_str());
             let mut backoff_secs = 2u64;
+            let mut has_initial_history = false;
 
             loop {
+                let (offset, history_res) = tokio::join!(
+                    crate::trading::sync_server_time(&client),
+                    fetch_klines(&client, &symbol, tf, 500, None),
+                );
+                if offset != 0 {
+                    time_offset.store(offset, Ordering::Relaxed);
+                }
+
+                match history_res {
+                    Ok(candles) => {
+                        let is_backfill = has_initial_history;
+                        has_initial_history = true;
+                        backoff_secs = 2;
+                        let _ = tx.send(MarketEvent::HistoryLoaded {
+                            request_id: req_id,
+                            candles,
+                            prepend: false,
+                            is_backfill,
+                            reached_end: false,
+                        });
+                        ctx.request_repaint();
+                    }
+                    Err(err) => {
+                        crate::log_warn!("拉取 K 线失败 ({symbol} {}): {err}", tf.as_str());
+                        let _ = tx.send(MarketEvent::Status {
+                            request_id: req_id,
+                            status: ConnectionStatus::Error(err),
+                        });
+                        ctx.request_repaint();
+                        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                        backoff_secs = (backoff_secs * 2).min(10);
+                        let _ = tx.send(MarketEvent::Status {
+                            request_id: req_id,
+                            status: ConnectionStatus::Connecting,
+                        });
+                        ctx.request_repaint();
+                        continue;
+                    }
+                }
+
                 let result = if let Some(proxy) = normalize_proxy(&proxy_url) {
                     match connect_ws_via_http_proxy(&ws_url, &proxy).await {
                         Ok(ws) => {
@@ -349,12 +453,18 @@ impl BinanceFeed {
                         Err(e) => Err(e),
                     }
                 } else {
-                    match tokio_tungstenite::connect_async(&ws_url).await {
-                        Ok((ws, _)) => {
+                    match tokio::time::timeout(
+                        WS_CONNECT_TIMEOUT,
+                        tokio_tungstenite::connect_async(&ws_url),
+                    )
+                    .await
+                    {
+                        Ok(Ok((ws, _))) => {
                             backoff_secs = 2;
                             read_ws_loop(ws, req_id, &tx, &ctx).await
                         }
-                        Err(e) => Err(format!("连接 WebSocket 失败: {e}")),
+                        Ok(Err(e)) => Err(format!("连接 WebSocket 失败: {e}")),
+                        Err(_) => Err("连接 WebSocket 超时".to_string()),
                     }
                 };
 
@@ -388,7 +498,7 @@ impl BinanceFeed {
         end_time: i64,
         ctx: egui::Context,
     ) {
-        if self.loading_older {
+        if self.loading_older || self.no_more_older {
             return;
         }
         let Ok(client) = self.http_client(&proxy_url) else {
@@ -399,17 +509,22 @@ impl BinanceFeed {
         let tx = self.tx.clone();
 
         let handle = self.rt.spawn(async move {
-            let candles = match fetch_klines(&client, &symbol, tf, 500, Some(end_time)).await {
-                Ok(c) => c,
+            let (candles, reached_end) = match fetch_klines(&client, &symbol, tf, 500, Some(end_time)).await {
+                Ok(c) => {
+                    let end = c.is_empty();
+                    (c, end)
+                }
                 Err(err) => {
                     crate::log_warn!("加载更早历史 K 线失败 ({symbol}): {err}");
-                    Vec::new()
+                    (Vec::new(), false)
                 }
             };
             let _ = tx.send(MarketEvent::HistoryLoaded {
                 request_id: req_id,
                 candles,
                 prepend: true,
+                is_backfill: false,
+                reached_end,
             });
             ctx.request_repaint();
         });
@@ -459,5 +574,12 @@ mod tests {
         assert_eq!(candle.open_time, 1700000000000);
         assert!((candle.close - 35123.4).abs() < 1e-9);
         assert_eq!(candle.close_time, 1700000899999);
+    }
+
+    #[test]
+    fn test_encode_base64() {
+        assert_eq!(encode_base64(b"user:pass"), "dXNlcjpwYXNz");
+        assert_eq!(encode_base64(b"a"), "YQ==");
+        assert_eq!(encode_base64(b"ab"), "YWI=");
     }
 }

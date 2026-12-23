@@ -8,12 +8,13 @@ use std::str::FromStr;
 type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct SymbolFilter {
     pub symbol: String,
     pub tick_size: Decimal,
     pub step_size: Decimal,
     pub min_qty: Decimal,
+    pub market_step_size: Decimal,
+    pub market_min_qty: Decimal,
     pub min_notional: Decimal,
 }
 
@@ -51,6 +52,8 @@ pub struct OpenOrder {
     pub orig_qty: f64,
     pub executed_qty: f64,
     pub reduce_only: bool,
+    pub close_position: bool,
+    pub working_type: String,
     pub status: String,
 }
 
@@ -61,6 +64,10 @@ impl OpenOrder {
         } else {
             self.stop_price
         }
+    }
+
+    pub fn remaining_qty(&self) -> f64 {
+        (self.orig_qty - self.executed_qty).max(0.0)
     }
 
     pub fn type_cn(&self) -> &'static str {
@@ -173,6 +180,8 @@ pub enum UserWsDelta {
         need_position_refresh: bool,
     },
     AccountUpdate,
+    AccountConfigUpdate,
+    ListenKeyExpired,
 }
 
 pub fn align_step(val: Decimal, step: Decimal) -> Decimal {
@@ -221,10 +230,42 @@ pub fn check_notional_limit(
     if reduce_only {
         return Ok(());
     }
-    let notional = qty * ref_price;
-    if max_notional > 0.0 && notional > max_notional {
+    if max_notional > 0.0 {
+        if !ref_price.is_finite() || ref_price <= 0.0 {
+            return Err("尚未获取到有效参考价格，无法执行风控校验，请稍后重试".to_string());
+        }
+        let notional = qty * ref_price;
+        if notional > max_notional {
+            return Err(format!(
+                "订单名义价值 {notional:.2} USDT 超过本地风控上限 {max_notional:.2} USDT"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn check_min_notional(
+    qty: Decimal,
+    ref_price: f64,
+    filter: Option<&SymbolFilter>,
+    reduce_only: bool,
+) -> Result<(), String> {
+    if reduce_only {
+        return Ok(());
+    }
+    let Some(f) = filter.filter(|f| f.min_notional > Decimal::ZERO) else {
+        return Ok(());
+    };
+    if !ref_price.is_finite() || ref_price <= 0.0 {
+        return Ok(());
+    }
+    let price_dec = f64_to_decimal(ref_price)?;
+    let notional = qty * price_dec;
+    if notional < f.min_notional {
         return Err(format!(
-            "订单名义价值 {notional:.2} USDT 超过本地风控上限 {max_notional:.2} USDT"
+            "订单名义价值 {:.2} USDT 小于交易所最小要求 {} USDT",
+            notional,
+            format_decimal_clean(f.min_notional)
         ));
     }
     Ok(())
@@ -235,16 +276,30 @@ pub fn build_order_query_params(
     filter: Option<&SymbolFilter>,
     hedge_mode: bool,
 ) -> Result<(Vec<(String, String)>, String), String> {
-    let qty = align_opt(f64_to_decimal(req.qty)?, filter.map(|f| f.step_size));
+    let step = filter.map(|f| {
+        if req.order_type == OrderType::Market && f.market_step_size > Decimal::ZERO {
+            f.market_step_size
+        } else {
+            f.step_size
+        }
+    });
+    let min_qty = filter.map(|f| {
+        if req.order_type == OrderType::Market && f.market_min_qty > Decimal::ZERO {
+            f.market_min_qty
+        } else {
+            f.min_qty
+        }
+    });
+    let qty = align_opt(f64_to_decimal(req.qty)?, step);
     if qty <= Decimal::ZERO {
         return Err("下单数量必须大于 0".to_string());
     }
-    if let Some(f) = filter {
-        if qty < f.min_qty {
+    if let Some(min_q) = min_qty {
+        if qty < min_q {
             return Err(format!(
                 "下单数量 {} 小于最小下单量 {}",
                 format_decimal_clean(qty),
-                format_decimal_clean(f.min_qty)
+                format_decimal_clean(min_q)
             ));
         }
     }
@@ -359,6 +414,10 @@ fn default_one() -> u32 {
     1
 }
 
+fn default_contract_price() -> String {
+    "CONTRACT_PRICE".to_string()
+}
+
 pub fn parse_exchange_info(body: &str) -> Result<HashMap<String, SymbolFilter>, String> {
     #[derive(Deserialize)]
     struct RawFilter<'a> {
@@ -394,6 +453,8 @@ pub fn parse_exchange_info(body: &str) -> Result<HashMap<String, SymbolFilter>, 
             tick_size: Decimal::ZERO,
             step_size: Decimal::ZERO,
             min_qty: Decimal::ZERO,
+            market_step_size: Decimal::ZERO,
+            market_min_qty: Decimal::ZERO,
             min_notional: Decimal::ZERO,
         };
         for rf in s.filters {
@@ -402,6 +463,10 @@ pub fn parse_exchange_info(body: &str) -> Result<HashMap<String, SymbolFilter>, 
                 "LOT_SIZE" => {
                     f.step_size = rf.step_size;
                     f.min_qty = rf.min_qty;
+                }
+                "MARKET_LOT_SIZE" => {
+                    f.market_step_size = rf.step_size;
+                    f.market_min_qty = rf.min_qty;
                 }
                 "MIN_NOTIONAL" => f.min_notional = rf.notional,
                 _ => {}
@@ -497,6 +562,10 @@ pub fn parse_open_orders(body: &str) -> Result<Vec<OpenOrder>, String> {
         executed_qty: f64,
         #[serde(rename = "reduceOnly", default)]
         reduce_only: bool,
+        #[serde(rename = "closePosition", default)]
+        close_position: bool,
+        #[serde(rename = "workingType", default = "default_contract_price")]
+        working_type: String,
         #[serde(default = "default_new")]
         status: String,
     }
@@ -516,6 +585,8 @@ pub fn parse_open_orders(body: &str) -> Result<Vec<OpenOrder>, String> {
                 orig_qty: r.orig_qty,
                 executed_qty: r.executed_qty,
                 reduce_only: r.reduce_only,
+                close_position: r.close_position,
+                working_type: r.working_type,
                 status: r.status,
             })
         })
@@ -542,6 +613,10 @@ pub fn parse_user_ws_message(text: &str) -> Option<UserWsDelta> {
         z: f64,
         #[serde(rename = "R", default)]
         reduce_only: bool,
+        #[serde(default)]
+        cp: bool,
+        #[serde(default = "default_contract_price")]
+        wt: String,
         #[serde(rename = "X")]
         status: String,
     }
@@ -554,6 +629,8 @@ pub fn parse_user_ws_message(text: &str) -> Option<UserWsDelta> {
     let ev: RawWsEvent<'_> = serde_json::from_str(text).ok()?;
     match ev.e {
         "ACCOUNT_UPDATE" => Some(UserWsDelta::AccountUpdate),
+        "ACCOUNT_CONFIG_UPDATE" => Some(UserWsDelta::AccountConfigUpdate),
+        "listenKeyExpired" => Some(UserWsDelta::ListenKeyExpired),
         "ORDER_TRADE_UPDATE" => {
             let o = ev.o?;
             let is_open = matches!(o.status.as_str(), "NEW" | "PARTIALLY_FILLED");
@@ -570,6 +647,8 @@ pub fn parse_user_ws_message(text: &str) -> Option<UserWsDelta> {
                     orig_qty: o.q,
                     executed_qty: o.z,
                     reduce_only: o.reduce_only,
+                    close_position: o.cp,
+                    working_type: o.wt,
                     status: o.status,
                 },
                 is_open,
@@ -611,6 +690,8 @@ mod tests {
             tick_size: Decimal::from_str("0.1").unwrap(),
             step_size: Decimal::from_str("0.001").unwrap(),
             min_qty: Decimal::from_str("0.001").unwrap(),
+            market_step_size: Decimal::from_str("0.001").unwrap(),
+            market_min_qty: Decimal::from_str("0.001").unwrap(),
             min_notional: Decimal::from_str("5").unwrap(),
         };
         let req = PlaceOrderRequest {
@@ -671,6 +752,30 @@ mod tests {
     fn test_notional_guardrail_check() {
         assert!(check_notional_limit(0.05, 95_000.0, 10_000.0, false).is_ok());
         assert!(check_notional_limit(0.5, 95_000.0, 10_000.0, false).is_err());
+        assert!(check_notional_limit(0.5, 0.0, 10_000.0, false).is_err());
         assert!(check_notional_limit(0.5, 95_000.0, 10_000.0, true).is_ok());
+        assert!(check_notional_limit(0.5, 0.0, 10_000.0, true).is_ok());
+
+        let filter = SymbolFilter {
+            symbol: "BTCUSDT".to_string(),
+            tick_size: Decimal::from_str("0.1").unwrap(),
+            step_size: Decimal::from_str("0.001").unwrap(),
+            min_qty: Decimal::from_str("0.001").unwrap(),
+            market_step_size: Decimal::from_str("0.01").unwrap(),
+            market_min_qty: Decimal::from_str("0.01").unwrap(),
+            min_notional: Decimal::from_str("5").unwrap(),
+        };
+        assert!(check_min_notional(Decimal::from_str("0.001").unwrap(), 1000.0, Some(&filter), false).is_err());
+        assert!(check_min_notional(Decimal::from_str("0.001").unwrap(), 1000.0, Some(&filter), true).is_ok());
+        assert!(check_min_notional(Decimal::from_str("0.01").unwrap(), 1000.0, Some(&filter), false).is_ok());
+
+        assert!(matches!(
+            parse_user_ws_message(r#"{"e":"listenKeyExpired","E":1700000000000}"#),
+            Some(UserWsDelta::ListenKeyExpired)
+        ));
+        assert!(matches!(
+            parse_user_ws_message(r#"{"e":"ACCOUNT_CONFIG_UPDATE","E":1700000000000}"#),
+            Some(UserWsDelta::AccountConfigUpdate)
+        ));
     }
 }
