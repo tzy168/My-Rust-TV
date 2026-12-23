@@ -58,6 +58,14 @@ Windows 本地一键编译并安装到桌面图标（可直接双击启动）：
 powershell -ExecutionPolicy Bypass -File .\scripts\install-desktop.ps1
 ```
 
+macOS（Apple Silicon M 芯片 / Intel 芯片）本地一键编译并安装到「应用程序」与桌面图标（需已安装 Xcode 命令行工具 `xcode-select --install`）：
+
+```bash
+bash ./scripts/install-desktop.sh
+```
+
+> macOS 脚本会自动识别当前芯片架构（M 芯片 / Intel 芯片）并打包为带应用图标的 `My-Rust-TV.app`；如需手动指定架构或构建通用包，可附加 `--arch arm64`、`--arch x64` 或 `--arch universal`（另支持 `--launch` 安装后立即启动、`--skip-build` 跳过编译）。
+
 运行单元测试：
 
 ```bash
@@ -128,6 +136,15 @@ cargo test
    ```bash
    cargo run --release
    ```
+   - One-click build & install desktop icon on Windows:
+     ```powershell
+     powershell -ExecutionPolicy Bypass -File .\scripts\install-desktop.ps1
+     ```
+   - One-click build & install desktop icon on macOS (Apple Silicon & Intel; requires `xcode-select --install`):
+     ```bash
+     bash ./scripts/install-desktop.sh
+     ```
+     *(Auto-detects Apple Silicon / Intel; supports `--arch arm64|x64|universal`, `--launch`, and `--skip-build`.)*
 3. **Shortcuts**: `1`–`6` select tools, `M` toggle magnet (`Ctrl`/`Cmd` to invert), `L` log scale, `R` reset view, `Shift+Drag` measure / horizontal lock, `Ctrl+Z` / `Ctrl+Y` (`Cmd+Z` / `Cmd+Shift+Z` on macOS) undo/redo. Trackpad smooth scroll and pinch-to-zoom are supported on macOS.
 4. **Security**: When creating Binance API keys, enable **Read & Futures Trading only** — never enable withdrawals.
 
