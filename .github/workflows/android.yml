@@ -44,7 +44,7 @@ jobs:
       - name: Resolve Android NDK
         shell: bash
         run: |
-          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK:-${ANDROID_NDK_LATEST_HOME:-}}}"
           if [[ -z "$NDK_DIR" || ! -d "$NDK_DIR" ]]; then
             NDK_DIR=$(find "${ANDROID_HOME}/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
           fi
@@ -59,7 +59,7 @@ jobs:
       - name: Build Rust shared library (arm64-v8a)
         shell: bash
         run: |
-          (cd android/rust && cargo ndk -t arm64-v8a -p 24 -o ../app/src/main/jniLibs build --release)
+          (cd android/rust && cargo ndk -t arm64-v8a --platform 24 -o ../app/src/main/jniLibs build --release)
 
           SO_PATH="android/app/src/main/jniLibs/arm64-v8a/libmy_rust_tv.so"
           READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
