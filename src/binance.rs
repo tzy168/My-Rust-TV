@@ -571,6 +571,67 @@ impl BinanceFeed {
     }
 }
 
+const EXIT_IP_ENDPOINTS: &[&str] = &[
+    "https://api64.ipify.org",
+    "https://api.ipify.org",
+    "https://ifconfig.me/ip",
+];
+
+#[derive(Debug, Clone, Default)]
+pub enum ExitIpState {
+    #[default]
+    Idle,
+    Checking,
+    Found(String),
+    Error(String),
+}
+
+fn parse_exit_ip(raw: &str) -> Option<String> {
+    let ip = raw.trim().parse::<std::net::IpAddr>().ok()?;
+    Some(ip.to_string())
+}
+
+pub fn spawn_exit_ip_check(
+    rt: &tokio::runtime::Handle,
+    proxy_url: String,
+    ctx: egui::Context,
+) -> mpsc::Receiver<Result<String, String>> {
+    let (tx, rx) = mpsc::channel();
+    rt.spawn(async move {
+        let res = fetch_exit_ip(&proxy_url).await;
+        let _ = tx.send(res);
+        ctx.request_repaint();
+    });
+    rx
+}
+
+async fn fetch_exit_ip(proxy_url: &str) -> Result<String, String> {
+    let client = build_http_client(proxy_url)?;
+    let mut last_err = String::from("未能获取出口 IP");
+    for &url in EXIT_IP_ENDPOINTS {
+        match client
+            .get(url)
+            .timeout(Duration::from_secs(6))
+            .header("User-Agent", "curl/8.0")
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => match resp.text().await {
+                Ok(body) => {
+                    if let Some(ip) = parse_exit_ip(&body) {
+                        return Ok(ip);
+                    }
+                    last_err = format!("接口 {url} 返回非有效 IP");
+                }
+                Err(e) => last_err = format!("读取响应失败: {e}"),
+            },
+            Ok(resp) => last_err = format!("接口返回状态 {}", resp.status()),
+            Err(e) => last_err = format!("请求失败: {e}"),
+        }
+    }
+    Err(last_err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,5 +681,13 @@ mod tests {
         assert_eq!(encode_base64(b"user:pass"), "dXNlcjpwYXNz");
         assert_eq!(encode_base64(b"a"), "YQ==");
         assert_eq!(encode_base64(b"ab"), "YWI=");
+    }
+
+    #[test]
+    fn test_parse_exit_ip() {
+        assert_eq!(parse_exit_ip("203.0.113.42\n"), Some("203.0.113.42".into()));
+        assert_eq!(parse_exit_ip("  2001:db8::1  "), Some("2001:db8::1".into()));
+        assert_eq!(parse_exit_ip("<html>403</html>"), None);
+        assert_eq!(parse_exit_ip(""), None);
     }
 }

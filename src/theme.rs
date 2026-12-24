@@ -428,6 +428,49 @@ pub fn tv_input_field(
         .inner
 }
 
+pub fn tv_pasteable_input_field(
+    ui: &mut Ui,
+    id_salt: &str,
+    text: &mut String,
+    hint: &str,
+    password: bool,
+    monospace: bool,
+    p: &ThemePalette,
+) -> Option<bool> {
+    #[cfg(target_os = "android")]
+    {
+        let mut pasted = None;
+        let btn_w = 54.0;
+        let input_w = (ui.available_width() - btn_w - 6.0).max(80.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.allocate_ui_with_layout(
+                Vec2::new(input_w, 28.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_width(input_w);
+                    tv_input_field(ui, id_salt, text, hint, password, monospace, p);
+                },
+            );
+            if ghost_button(ui, "粘贴", btn_w, 28.0, p).clicked() {
+                match crate::clipboard::read_text() {
+                    Some(clip) if !clip.trim().is_empty() => {
+                        *text = clip.trim().to_string();
+                        pasted = Some(true);
+                    }
+                    _ => pasted = Some(false),
+                }
+            }
+        });
+        pasted
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        tv_input_field(ui, id_salt, text, hint, password, monospace, p);
+        None
+    }
+}
+
 pub fn tv_inline_number_field(
     ui: &mut Ui,
     id_salt: &str,

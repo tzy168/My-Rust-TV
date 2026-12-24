@@ -1,6 +1,6 @@
 use crate::model::{format_price, AppConfig};
 use crate::theme::{
-    accent_button, ghost_button, tv_inline_number_field, tv_input_field, underline_tab,
+    accent_button, ghost_button, tv_inline_number_field, tv_pasteable_input_field, underline_tab,
     ThemePalette,
 };
 use crate::trading::{
@@ -761,7 +761,7 @@ pub fn render_api_settings_content(
             .color(palette.text_secondary),
     );
     ui.add_space(2.0);
-    tv_input_field(
+    match tv_pasteable_input_field(
         ui,
         "settings_api_key",
         &mut modal.api_key_input,
@@ -769,7 +769,11 @@ pub fn render_api_settings_content(
         false,
         true,
         palette,
-    );
+    ) {
+        Some(true) => modal.status_msg.clear(),
+        Some(false) => modal.status_msg = "剪贴板为空，请先复制后再粘贴".into(),
+        None => {}
+    }
     ui.add_space(10.0);
 
     ui.label(
@@ -783,7 +787,7 @@ pub fn render_api_settings_content(
     } else {
         "粘贴 Binance API Secret"
     };
-    tv_input_field(
+    match tv_pasteable_input_field(
         ui,
         "settings_api_secret",
         &mut modal.api_secret_input,
@@ -791,7 +795,11 @@ pub fn render_api_settings_content(
         true,
         true,
         palette,
-    );
+    ) {
+        Some(true) => modal.status_msg.clear(),
+        Some(false) => modal.status_msg = "剪贴板为空，请先复制后再粘贴".into(),
+        None => {}
+    }
 
     ui.add_space(14.0);
     ui.separator();

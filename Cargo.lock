@@ -1536,6 +1536,7 @@ dependencies = [
  "futures-util",
  "hex",
  "hmac",
+ "jni",
  "keyring",
  "log",
  "native-tls",

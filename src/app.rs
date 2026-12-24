@@ -1,8 +1,9 @@
-use crate::binance::BinanceFeed;
+use crate::binance::{spawn_exit_ip_check, BinanceFeed, ExitIpState};
 use crate::chart::{
     render_chart, ChartInteractionState, ChartTradeAction, EmaLine, FvgMitigationMode,
     FvgThresholdMode, MAX_EMA_LINES,
 };
+use crate::clipboard::copy_text;
 use crate::drawing::{DrawingStore, ToolKind};
 use crate::model::{
     app_data_dir, load_json, merge_older_candles, merge_recent_candles, save_json, upsert_candle,
@@ -13,7 +14,7 @@ use crate::theme::{
     draw_magnet_icon, draw_moon_icon, draw_redo_icon, draw_reset_icon, draw_search_icon,
     draw_settings_icon, draw_sun_icon, draw_tool_icon, draw_trash_icon, draw_undo_icon,
     ghost_button, pill_button, rail_icon_button, toolbar_divider, top_icon_button, tv_input_field,
-    CandleStyle, ThemeMode, ThemePalette,
+    tv_pasteable_input_field, CandleStyle, ThemeMode, ThemePalette,
 };
 use crate::trade_panel::{
     render_api_settings_content, render_confirm_modal, render_order_ticket,
@@ -95,6 +96,8 @@ pub struct MyRustTvApp {
     update_state: UpdateState,
     update_rx: Option<Receiver<Result<ReleaseInfo, String>>>,
     update_silent: bool,
+    exit_ip_state: ExitIpState,
+    exit_ip_rx: Option<Receiver<Result<String, String>>>,
     initialized: bool,
     need_reset_view: bool,
 }
@@ -162,6 +165,8 @@ impl MyRustTvApp {
             update_state: UpdateState::Idle,
             update_rx: None,
             update_silent: false,
+            exit_ip_state: ExitIpState::Idle,
+            exit_ip_rx: None,
             initialized: false,
             need_reset_view: true,
         }
@@ -199,6 +204,130 @@ impl MyRustTvApp {
                 }
             }
         }
+    }
+
+    fn trigger_exit_ip_check(&mut self, ctx: &egui::Context) {
+        self.exit_ip_state = ExitIpState::Checking;
+        self.exit_ip_rx = Some(spawn_exit_ip_check(
+            &self.feed.rt_handle(),
+            self.config.proxy_url.clone(),
+            ctx.clone(),
+        ));
+    }
+
+    fn poll_exit_ip_events(&mut self) {
+        let Some(rx) = &self.exit_ip_rx else {
+            return;
+        };
+        if let Ok(res) = rx.try_recv() {
+            self.exit_ip_rx = None;
+            self.exit_ip_state = match res {
+                Ok(ip) => ExitIpState::Found(ip),
+                Err(err) => ExitIpState::Error(err),
+            };
+        }
+    }
+
+    fn render_exit_ip_box(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &ThemePalette,
+    ) {
+        let checking =
+            matches!(self.exit_ip_state, ExitIpState::Checking) || self.exit_ip_rx.is_some();
+        Frame::none()
+            .fill(palette.surface_bg)
+            .stroke(Stroke::new(1.0_f32, palette.border))
+            .rounding(Rounding::same(6.0))
+            .inner_margin(Margin::same(10.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("当前出口 IP")
+                            .size(12.0)
+                            .strong()
+                            .color(palette.text_primary),
+                    );
+                    ui.label(
+                        RichText::new("币安白名单用")
+                            .size(11.0)
+                            .color(palette.text_muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let btn_label = if checking {
+                            "检测中..."
+                        } else if matches!(self.exit_ip_state, ExitIpState::Found(_)) {
+                            "重新检测"
+                        } else {
+                            "检测出口 IP"
+                        };
+                        if ghost_button(ui, btn_label, 86.0, 24.0, palette).clicked() && !checking {
+                            self.trigger_exit_ip_check(ctx);
+                        }
+                        if let ExitIpState::Found(ip) = self.exit_ip_state.clone() {
+                            if accent_button(ui, "复制 IP", 66.0, 24.0, palette).clicked() {
+                                if copy_text(ctx, &ip) {
+                                    self.set_toast(true, format!("已复制出口 IP：{ip}"));
+                                } else {
+                                    self.set_toast(false, "写入系统剪贴板失败".into());
+                                }
+                            }
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                match &self.exit_ip_state {
+                    ExitIpState::Idle => {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "点击检测本客户端当前公网出口 IP（自动复用代理 / VPN 通道）。",
+                                )
+                                .size(11.5)
+                                .color(palette.text_secondary),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    ExitIpState::Checking => {
+                        ui.label(
+                            RichText::new("正在检测当前出口 IP...")
+                                .size(11.5)
+                                .color(palette.text_secondary),
+                        );
+                    }
+                    ExitIpState::Found(ip) => {
+                        let via = if self.config.proxy_url.trim().is_empty() {
+                            "经系统网络 / VPN"
+                        } else {
+                            "经已配置 HTTP 代理"
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(ip)
+                                    .monospace()
+                                    .size(13.0)
+                                    .strong()
+                                    .color(palette.bull),
+                            );
+                            ui.label(RichText::new(via).size(11.0).color(palette.text_muted));
+                        });
+                    }
+                    ExitIpState::Error(err) => {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("检测失败：{err}"))
+                                    .size(11.5)
+                                    .color(palette.bear),
+                            )
+                            .wrap(),
+                        );
+                    }
+                }
+            });
     }
 
     fn save_config(&self) {
@@ -1708,7 +1837,7 @@ impl MyRustTvApp {
                                                                 .color(palette.text_secondary),
                                                         );
                                                         ui.add_space(2.0);
-                                                        tv_input_field(
+                                                        match tv_pasteable_input_field(
                                                             ui,
                                                             "settings_proxy_input",
                                                             &mut self.proxy_input,
@@ -1716,7 +1845,11 @@ impl MyRustTvApp {
                                                             false,
                                                             true,
                                                             palette,
-                                                        );
+                                                        ) {
+                                                            Some(true) => self.set_toast(true, "已粘贴代理地址".into()),
+                                                            Some(false) => self.set_toast(false, "剪贴板为空，请先复制后再粘贴".into()),
+                                                            None => {}
+                                                        }
                                                         ui.add_space(14.0);
                                                         ui.horizontal(|ui| {
                                                             ui.spacing_mut().item_spacing.x = 8.0;
@@ -1725,6 +1858,8 @@ impl MyRustTvApp {
                                                             {
                                                                 self.config.proxy_url =
                                                                     self.proxy_input.trim().to_string();
+                                                                self.exit_ip_state = ExitIpState::Idle;
+                                                                self.exit_ip_rx = None;
                                                                 self.switch_feed(ctx, false);
                                                                 if let Some((k, s)) = load_credentials() {
                                                                     self.trading.connect(
@@ -1740,6 +1875,8 @@ impl MyRustTvApp {
                                                             {
                                                                 self.proxy_input.clear();
                                                                 self.config.proxy_url.clear();
+                                                                self.exit_ip_state = ExitIpState::Idle;
+                                                                self.exit_ip_rx = None;
                                                                 self.switch_feed(ctx, false);
                                                                 if let Some((k, s)) = load_credentials() {
                                                                     self.trading.connect(
@@ -1752,8 +1889,12 @@ impl MyRustTvApp {
                                                                 self.set_toast(true, "已清空代理并尝试直连".into());
                                                             }
                                                         });
+                                                        ui.add_space(14.0);
+                                                        self.render_exit_ip_box(ui, ctx, palette);
                                                     }
                                                     SettingsTab::Api => {
+                                                        self.render_exit_ip_box(ui, ctx, palette);
+                                                        ui.add_space(10.0);
                                                         let (act, dirty) = render_api_settings_content(
                                                             ui,
                                                             &mut self.api_modal,
@@ -1932,8 +2073,11 @@ impl MyRustTvApp {
                                 ctx.open_url(egui::OpenUrl::new_tab(info.download_url.clone()));
                             }
                             if ghost_button(ui, "复制链接", 84.0, 28.0, palette).clicked() {
-                                ctx.copy_text(info.download_url.clone());
-                                self.set_toast(true, "已复制下载链接".into());
+                                if copy_text(ctx, &info.download_url) {
+                                    self.set_toast(true, "已复制下载链接".into());
+                                } else {
+                                    self.set_toast(false, "写入系统剪贴板失败".into());
+                                }
                             }
                             if cfg!(target_os = "android")
                                 && ghost_button(ui, "发布页", 70.0, 28.0, palette).clicked()
@@ -2291,6 +2435,7 @@ impl eframe::App for MyRustTvApp {
         self.poll_market_events();
         self.poll_trade_events();
         self.poll_update_events();
+        self.poll_exit_ip_events();
         self.flush_drawings_save_if_due(ctx);
 
         if let Some((_, _, t)) = &self.toast {

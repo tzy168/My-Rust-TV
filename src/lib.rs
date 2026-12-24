@@ -1,6 +1,7 @@
 mod app;
 mod binance;
 mod chart;
+mod clipboard;
 mod drawing;
 mod logger;
 mod model;
@@ -155,6 +156,7 @@ pub fn run_android(app: winit::platform::android::activity::AndroidApp) {
         android_logger::Config::default().with_max_level(log::LevelFilter::Info),
     );
     binance::ensure_tls_provider();
+    clipboard::set_android_app(app.clone());
     if let Some(dir) = app.internal_data_path() {
         model::set_app_data_dir_override(dir);
     }
