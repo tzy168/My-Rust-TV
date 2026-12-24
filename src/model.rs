@@ -1,4 +1,4 @@
-use crate::chart::{EmaConfig, FvgConfig};
+use crate::chart::{EmaConfig, FvgConfig, PriceActionConfig};
 use crate::theme::{CandleStyle, ThemeMode};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -146,6 +146,7 @@ pub struct AppConfig {
     pub max_order_notional_usdt: f64,
     pub fvg: FvgConfig,
     pub ema: EmaConfig,
+    pub pa: PriceActionConfig,
 }
 
 impl Default for AppConfig {
@@ -169,6 +170,7 @@ impl Default for AppConfig {
             max_order_notional_usdt: 10_000.0,
             fvg: FvgConfig::default(),
             ema: EmaConfig::default(),
+            pa: PriceActionConfig::default(),
         }
     }
 }
@@ -403,6 +405,8 @@ mod tests {
         assert!(!cfg.ema.enabled);
         assert_eq!(cfg.ema.lines.len(), 1);
         assert_eq!(cfg.ema.lines[0].period, 20);
+        assert!(!cfg.pa.enabled);
+        assert!(cfg.pa.ema_filter);
 
         let updated = AppConfig {
             theme: ThemeMode::Light,

@@ -224,7 +224,8 @@ pub fn draw_candles_and_volume(
         Color32::from_rgba_unmultiplied(palette.bear.r(), palette.bear.g(), palette.bear.b(), 56);
     let bull_wick = Stroke::new(1.0_f32, palette.bull);
     let bear_wick = Stroke::new(1.0_f32, palette.bear);
-    let bull_hollow_stroke = Stroke::new(1.2_f32, palette.bull);
+    const HOLLOW_STROKE_W: f32 = 1.0;
+    let bull_hollow_stroke = Stroke::new(HOLLOW_STROKE_W, palette.bull);
     let can_hollow = candle_style == CandleStyle::Hollow && half_w >= 1.5;
 
     for c in visible {
@@ -254,15 +255,17 @@ pub fn draw_candles_and_volume(
         let bottom = y_open.max(y_close).max(top + 1.0);
         let body = Rect::from_min_max(Pos2::new(x - half_w, top), Pos2::new(x + half_w, bottom));
 
-        if can_hollow && is_bull && (bottom - top) >= 2.0 {
+        if can_hollow && is_bull && (bottom - top) >= 3.0 {
             if y_high < top {
                 painter.line_segment([Pos2::new(x, y_high), Pos2::new(x, top)], wick_stroke);
             }
             if y_low > bottom {
                 painter.line_segment([Pos2::new(x, bottom), Pos2::new(x, y_low)], wick_stroke);
             }
-            painter.rect_filled(body, 0.0, palette.plot_bg);
-            painter.rect_stroke(body, 0.0, bull_hollow_stroke);
+            // egui 0.29 的 rect_stroke 为居中描边，向内缩半个线宽使外轮廓与实心 K 线严格等宽等高
+            let hollow_rect = body.shrink(HOLLOW_STROKE_W * 0.5);
+            painter.rect_filled(hollow_rect, 0.0, palette.plot_bg);
+            painter.rect_stroke(hollow_rect, 0.0, bull_hollow_stroke);
         } else {
             painter.line_segment([Pos2::new(x, y_high), Pos2::new(x, y_low)], wick_stroke);
             painter.rect_filled(body, 0.0, color);

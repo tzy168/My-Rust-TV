@@ -1,7 +1,7 @@
 use crate::binance::{spawn_exit_ip_check, BinanceFeed, ExitIpState};
 use crate::chart::{
     render_chart, ChartInteractionState, ChartTradeAction, EmaLine, FvgMitigationMode,
-    FvgThresholdMode, MAX_EMA_LINES,
+    FvgThresholdMode, PaSensitivity, MAX_EMA_LINES,
 };
 use crate::clipboard::copy_text;
 use crate::drawing::{DrawingStore, ToolKind};
@@ -949,6 +949,170 @@ impl MyRustTvApp {
                                     changed = true;
                                 }
                             }
+                            if changed {
+                                self.save_config();
+                            }
+                        },
+                    );
+
+                    // Al Brooks Price Action (H1/H2, L1/L2, BO/BP + EMA20) toggle & options menu
+                    if pill_button(ui, "PA", self.config.pa.enabled, palette)
+                        .on_hover_text("开启 / 关闭 Price Action 结构识别 (H1/H2, L1/L2, BO/BP)")
+                        .clicked()
+                    {
+                        self.config.pa.enabled = !self.config.pa.enabled;
+                        self.save_config();
+                    }
+                    let (prect, presp) =
+                        ui.allocate_exact_size(Vec2::new(20.0, 26.0), Sense::click());
+                    if ui.is_rect_visible(prect) {
+                        if presp.hovered() {
+                            ui.painter()
+                                .rect_filled(prect, Rounding::same(4.0), palette.hover_bg);
+                        }
+                        draw_chevron_down(
+                            ui.painter(),
+                            Rect::from_center_size(prect.center(), Vec2::splat(12.0)),
+                            if self.config.pa.enabled {
+                                palette.active_text
+                            } else if presp.hovered() {
+                                palette.text_primary
+                            } else {
+                                palette.text_secondary
+                            },
+                        );
+                    }
+                    if presp.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let pa_menu_id = ui.make_persistent_id("pa_options_menu");
+                    let presp = presp.on_hover_text("Price Action 设置");
+                    if presp.clicked() {
+                        ui.memory_mut(|m| m.toggle_popup(pa_menu_id));
+                    }
+                    egui::popup_below_widget(
+                        ui,
+                        pa_menu_id,
+                        &presp,
+                        egui::PopupCloseBehavior::CloseOnClickOutside,
+                        |ui| {
+                            ui.set_min_width(214.0);
+                            let mut changed = false;
+                            changed |= ui
+                                .checkbox(&mut self.config.pa.enabled, "启用 Price Action 识别")
+                                .changed();
+                            changed |= ui
+                                .checkbox(&mut self.config.pa.ema_filter, "结合 EMA20 趋势过滤")
+                                .changed();
+                            let ema20_visible = self.config.ema.enabled
+                                && self
+                                    .config
+                                    .ema
+                                    .lines
+                                    .iter()
+                                    .any(|l| l.enabled && l.period == 20);
+                            if self.config.pa.ema_filter && !ema20_visible {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(18.0);
+                                    if ui
+                                        .small_button("同时显示 EMA20 均线")
+                                        .on_hover_text("开启 EMA20 曲线，方便对照回调位置")
+                                        .clicked()
+                                    {
+                                        self.config.ema.enabled = true;
+                                        if let Some(l) = self
+                                            .config
+                                            .ema
+                                            .lines
+                                            .iter_mut()
+                                            .find(|l| l.period == 20)
+                                        {
+                                            l.enabled = true;
+                                        } else if self.config.ema.lines.len() < MAX_EMA_LINES {
+                                            self.config.ema.lines.insert(0, EmaLine::default());
+                                        }
+                                        changed = true;
+                                    }
+                                });
+                            }
+                            ui.separator();
+                            changed |= ui
+                                .checkbox(&mut self.config.pa.show_h2_l2, "显示 H2 / L2 (二次回调)")
+                                .changed();
+                            changed |= ui
+                                .checkbox(&mut self.config.pa.show_h1_l1, "显示 H1 / L1 (首次回调)")
+                                .changed();
+                            changed |= ui
+                                .checkbox(&mut self.config.pa.show_bo_bp, "显示 突破回调 (BO / BP)")
+                                .changed();
+                            if self.config.pa.show_bo_bp {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(14.0);
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut self.config.pa.show_active_bo,
+                                            "显示待回踩突破位",
+                                        )
+                                        .changed();
+                                });
+                            }
+                            ui.separator();
+                            ui.label(
+                                RichText::new("过滤强度 (ATR · 适用 5m/15m/1h)")
+                                    .size(11.0)
+                                    .color(palette.text_secondary),
+                            );
+                            ui.horizontal(|ui| {
+                                for (mode, label) in [
+                                    (PaSensitivity::Relaxed, "宽松"),
+                                    (PaSensitivity::Standard, "标准"),
+                                    (PaSensitivity::Strict, "严格"),
+                                ] {
+                                    if ui
+                                        .selectable_label(self.config.pa.sensitivity == mode, label)
+                                        .clicked()
+                                        && self.config.pa.sensitivity != mode
+                                    {
+                                        self.config.pa.sensitivity = mode;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new("最大显示数量")
+                                    .size(11.0)
+                                    .color(palette.text_secondary),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("H/L")
+                                        .size(11.0)
+                                        .color(palette.text_secondary),
+                                );
+                                changed |= ui
+                                    .add_sized(
+                                        Vec2::new(42.0, 22.0),
+                                        egui::DragValue::new(&mut self.config.pa.max_hl_signals)
+                                            .range(2..=40)
+                                            .speed(0.3),
+                                    )
+                                    .changed();
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("BO/BP")
+                                        .size(11.0)
+                                        .color(palette.text_secondary),
+                                );
+                                changed |= ui
+                                    .add_sized(
+                                        Vec2::new(42.0, 22.0),
+                                        egui::DragValue::new(&mut self.config.pa.max_bo_bp)
+                                            .range(1..=20)
+                                            .speed(0.2),
+                                    )
+                                    .changed();
+                            });
                             if changed {
                                 self.save_config();
                             }
@@ -2474,6 +2638,7 @@ impl eframe::App for MyRustTvApp {
                     self.config.candle_style,
                     &self.config.fvg,
                     &self.config.ema,
+                    &self.config.pa,
                     &palette,
                     &self.status,
                     self.feed.server_time_offset_ms(),

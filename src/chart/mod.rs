@@ -1,10 +1,12 @@
 mod ema;
 mod fvg;
 mod popup;
+mod price_action;
 mod render;
 
 pub use ema::{EmaConfig, EmaLine, MAX_EMA_LINES};
 pub use fvg::{FvgConfig, FvgMitigationMode, FvgThresholdMode};
+pub use price_action::{PaSensitivity, PriceActionConfig};
 
 use crate::drawing::{
     snap_to_ohlc, Anchor, Drawing, DrawingKind, DrawingStore, DrawingStyle, HitPart, ToolKind,
@@ -20,6 +22,7 @@ use std::time::Duration;
 use ema::{draw_ema_hud, draw_ema_lines};
 use fvg::draw_fvg_zones;
 use popup::render_drawing_popup;
+use price_action::{draw_price_action, PriceActionCache};
 use render::{
     draw_candles_and_volume, draw_dashed_segment, draw_exchange_overlays, draw_measure_overlay,
     draw_ohlc_hud, draw_price_badge, draw_price_grid_and_axis, draw_single_drawing,
@@ -76,6 +79,7 @@ pub struct ChartInteractionState {
     measuring_active: bool,
     horizontal_lock: bool,
     touch_mode: bool,
+    pa_cache: PriceActionCache,
 }
 
 impl ChartInteractionState {
@@ -116,6 +120,7 @@ pub fn render_chart(
     candle_style: CandleStyle,
     fvg_config: &FvgConfig,
     ema_config: &EmaConfig,
+    pa_config: &PriceActionConfig,
     palette: &ThemePalette,
     status: &ConnectionStatus,
     server_time_offset_ms: i64,
@@ -487,7 +492,18 @@ pub fn render_chart(
             candle_style,
             palette,
         );
-        draw_ema_lines(&plot_painter, candles, &transform, ema_config)
+        let ema_series = draw_ema_lines(&plot_painter, candles, &transform, ema_config);
+        draw_price_action(
+            &plot_painter,
+            plot_rect,
+            candles,
+            &transform,
+            interval_ms,
+            pa_config,
+            &mut state.pa_cache,
+            palette,
+        );
+        ema_series
     };
 
     // Live price dashed line + right-axis badge + countdown
