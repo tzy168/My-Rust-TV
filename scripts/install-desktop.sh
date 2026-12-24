@@ -81,7 +81,7 @@ APP_NAME="My-Rust-TV"
 BIN_NAME="my-rust-tv"
 BUNDLE_ID="com.myrusttv.app"
 APP_VERSION="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' "$REPO_ROOT/Cargo.toml")"
-APP_VERSION="${APP_VERSION:-1.1.1}"
+APP_VERSION="${APP_VERSION:-1.1.2}"
 
 detect_native_arch() {
     local machine

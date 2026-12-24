@@ -27,3 +27,7 @@
 
 - **PC（Windows / macOS）**：顶部 `PA` 开关悬停说明与设置菜单同步更新，缩放平移画布时继续复用 `PriceActionCache` 零重算渲染；深浅双主题均从 `ThemePalette` 取色保持清晰对比度。
 - **Android（横屏）**：新增开关接入 `PA` 下拉菜单并为菜单增加按 `ctx.screen_rect().height()` 自适应的 `ScrollArea` 高度约束，防止小屏横屏下拉项被底部裁切；最新端轻量提示标签做左右边界防裁剪；本次改动纯 Rust + 跨平台 `egui` 实现，不引入新依赖或平台专有接口。
+
+## 后续小改动记录
+
+- **2026-12-24 18:07 (+08:00)**：将项目版本号统一升级至 `1.1.2`（`Cargo.toml`、`Cargo.lock`、`android/rust/Cargo.toml`、`android/app/build.gradle`、`installer/my-rust-tv.iss`、`scripts/install-desktop.sh`），重新触发 `v1.1.2` 标签构建与发布。
