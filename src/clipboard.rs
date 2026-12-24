@@ -68,6 +68,19 @@ mod android {
         })
         .unwrap_or(false)
     }
+
+    pub fn set_screen_orientation(mode: i32) -> bool {
+        with_activity(|env, activity| {
+            env.call_method(
+                activity,
+                jni_str!("setScreenOrientationMode"),
+                jni_sig!("(I)Z"),
+                &[JValue::Int(mode)],
+            )?
+            .z()
+        })
+        .unwrap_or(false)
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -76,6 +89,11 @@ pub use android::set_android_app;
 #[cfg(target_os = "android")]
 pub fn read_text() -> Option<String> {
     android::read_text()
+}
+
+#[cfg(target_os = "android")]
+pub fn set_screen_orientation(mode: i32) -> bool {
+    android::set_screen_orientation(mode)
 }
 
 pub fn copy_text(ctx: &egui::Context, text: &str) -> bool {

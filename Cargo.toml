@@ -1,6 +1,6 @@
 [package]
 name = "my-rust-tv"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 license = "MIT"
 description = "Lightweight native desktop and Android charting and trading client for Binance USD-M Perpetual Futures"

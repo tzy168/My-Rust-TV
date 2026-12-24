@@ -4,6 +4,7 @@ import android.app.NativeActivity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.pm.ActivityInfo;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -59,5 +60,23 @@ public class MainActivity extends NativeActivity {
             Thread.currentThread().interrupt();
         }
         return ok.get();
+    }
+
+    public boolean setScreenOrientationMode(int mode) {
+        final int target;
+        if (mode == 1) {
+            target = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+        } else if (mode == 2) {
+            target = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;
+        } else {
+            target = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+        }
+        runOnUiThread(() -> {
+            try {
+                setRequestedOrientation(target);
+            } catch (Throwable ignored) {
+            }
+        });
+        return true;
     }
 }

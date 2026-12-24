@@ -881,3 +881,31 @@ pub fn draw_close_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
     painter.line_segment([d.left_top(), d.right_bottom()], s);
     painter.line_segment([d.right_top(), d.left_bottom()], s);
 }
+
+#[cfg(target_os = "android")]
+pub fn draw_rotate_screen_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
+    let s = Stroke::new(1.3_f32, fg);
+    let c = r.center();
+    // Tilted rounded phone outline
+    let phone = Rect::from_center_size(Pos2::new(c.x - 1.0, c.y + 1.0), Vec2::new(7.5, 10.5));
+    painter.rect_stroke(phone, Rounding::same(1.8), s);
+    painter.line_segment(
+        [
+            Pos2::new(phone.center().x - 1.2, phone.bottom() - 2.0),
+            Pos2::new(phone.center().x + 1.2, phone.bottom() - 2.0),
+        ],
+        Stroke::new(1.2_f32, fg),
+    );
+    // Curved rotation arrow at top-right
+    let arc_c = Pos2::new(c.x + 2.0, c.y - 1.5);
+    let rad = 5.2;
+    let mut pts = Vec::with_capacity(8);
+    for i in 0..=7 {
+        let a = -1.65 + (i as f32 / 7.0) * 1.45;
+        pts.push(arc_c + Vec2::new(a.cos(), a.sin()) * rad);
+    }
+    painter.add(Shape::line(pts, s));
+    let tip = arc_c + Vec2::new((-0.20f32).cos(), (-0.20f32).sin()) * rad;
+    painter.line_segment([tip, tip + Vec2::new(-3.0, -1.0)], s);
+    painter.line_segment([tip, tip + Vec2::new(-0.3, -3.1)], s);
+}

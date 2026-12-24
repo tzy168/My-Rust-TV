@@ -130,6 +130,25 @@ pub enum MarketEvent {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ScreenOrientation {
+    #[default]
+    Auto,
+    Portrait,
+    Landscape,
+}
+
+impl ScreenOrientation {
+    #[cfg(any(target_os = "android", test))]
+    pub fn as_android_mode(self) -> i32 {
+        match self {
+            ScreenOrientation::Auto => 0,
+            ScreenOrientation::Portrait => 1,
+            ScreenOrientation::Landscape => 2,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -146,6 +165,7 @@ pub struct AppConfig {
     pub max_order_notional_usdt: f64,
     pub show_chart_positions: bool,
     pub show_chart_orders: bool,
+    pub screen_orientation: ScreenOrientation,
     pub fvg: FvgConfig,
     pub ema: EmaConfig,
     pub pa: PriceActionConfig,
@@ -172,6 +192,7 @@ impl Default for AppConfig {
             max_order_notional_usdt: 10_000.0,
             show_chart_positions: true,
             show_chart_orders: true,
+            screen_orientation: ScreenOrientation::Auto,
             fvg: FvgConfig::default(),
             ema: EmaConfig::default(),
             pa: PriceActionConfig::default(),
@@ -414,6 +435,10 @@ mod tests {
         assert!(cfg.pa.show_gap_bar);
         assert!(cfg.show_chart_positions);
         assert!(cfg.show_chart_orders);
+        assert_eq!(cfg.screen_orientation, ScreenOrientation::Auto);
+        assert_eq!(ScreenOrientation::Auto.as_android_mode(), 0);
+        assert_eq!(ScreenOrientation::Portrait.as_android_mode(), 1);
+        assert_eq!(ScreenOrientation::Landscape.as_android_mode(), 2);
 
         let updated = AppConfig {
             theme: ThemeMode::Light,

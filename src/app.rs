@@ -1409,6 +1409,42 @@ impl MyRustTvApp {
                 self.save_config();
             }
 
+            // Mobile manual Portrait / Landscape toggle
+            #[cfg(target_os = "android")]
+            {
+                let next_ori = if portrait {
+                    crate::model::ScreenOrientation::Landscape
+                } else {
+                    crate::model::ScreenOrientation::Portrait
+                };
+                let tip = if portrait {
+                    "手动切换为横屏"
+                } else {
+                    "手动切换为竖屏"
+                };
+                if top_icon_button(
+                    ui,
+                    self.config.screen_orientation != crate::model::ScreenOrientation::Auto,
+                    tip,
+                    palette,
+                    crate::theme::draw_rotate_screen_icon,
+                )
+                .clicked()
+                {
+                    self.config.screen_orientation = next_ori;
+                    crate::clipboard::set_screen_orientation(next_ori.as_android_mode());
+                    self.save_config();
+                    self.set_toast(
+                        true,
+                        if portrait {
+                            "已切换为横屏（可在设置中恢复自动旋转）".into()
+                        } else {
+                            "已切换为竖屏（可在设置中恢复自动旋转）".into()
+                        },
+                    );
+                }
+            }
+
             // Minimal connection status pill
             let (status_txt, dot_color, tip) = match &self.status {
                 ConnectionStatus::Live => (
@@ -2234,6 +2270,36 @@ impl MyRustTvApp {
                     });
                 });
 
+                #[cfg(target_os = "android")]
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("屏幕方向")
+                            .size(12.0)
+                            .color(palette.text_secondary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        for (ori, label) in [
+                            (crate::model::ScreenOrientation::Landscape, "横屏"),
+                            (crate::model::ScreenOrientation::Portrait, "竖屏"),
+                            (crate::model::ScreenOrientation::Auto, "跟随"),
+                        ] {
+                            if pill_button(
+                                ui,
+                                label,
+                                self.config.screen_orientation == ori,
+                                palette,
+                            )
+                            .clicked()
+                                && self.config.screen_orientation != ori
+                            {
+                                self.config.screen_orientation = ori;
+                                crate::clipboard::set_screen_orientation(ori.as_android_mode());
+                                cfg_dirty = true;
+                            }
+                        }
+                    });
+                });
+
                 ui.add_space(10.0);
                 ui.separator();
                 ui.add_space(8.0);
@@ -2952,6 +3018,12 @@ impl eframe::App for MyRustTvApp {
         }
         if !self.initialized {
             self.initialized = true;
+            #[cfg(target_os = "android")]
+            if self.config.screen_orientation != crate::model::ScreenOrientation::Auto {
+                crate::clipboard::set_screen_orientation(
+                    self.config.screen_orientation.as_android_mode(),
+                );
+            }
             self.switch_feed(ctx, false);
             self.trigger_update_check(ctx, true);
             if let Some((k, s)) = load_credentials() {
