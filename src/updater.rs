@@ -178,7 +178,7 @@ fn is_newer_rolling(
 }
 
 fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
-    let core = s.trim().trim_start_matches('v').split('-').next()?;
+    let core = s.trim().trim_start_matches(['v', 'V']).split('-').next()?;
     let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next().unwrap_or("0").parse().ok()?;
@@ -201,7 +201,10 @@ mod tests {
     fn test_semver_comparison() {
         assert!(is_newer_semver("0.1.0", "v0.1.1"));
         assert!(is_newer_semver("0.1.0", "v0.2.0"));
+        assert!(is_newer_semver("0.1.0", "V1.0.1"));
+        assert!(is_newer_semver("V0.1.0", "v0.1.1"));
         assert!(!is_newer_semver("0.1.0", "v0.1.0"));
+        assert!(!is_newer_semver("1.0.1", "V1.0.1"));
         assert!(!is_newer_semver("0.2.0", "v0.1.9"));
     }
 

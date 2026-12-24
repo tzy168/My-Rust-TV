@@ -4,7 +4,6 @@ on:
   workflow_dispatch:
   push:
     branches: ["main"]
-    tags: ["v*"]
 
 permissions:
   contents: write
@@ -102,11 +101,7 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            VERSION_NAME="$APP_VER"
-          else
-            VERSION_NAME="${APP_VER}-dev.${APP_BUILD_NUMBER}+${APP_BUILD_SHA}"
-          fi
+          VERSION_NAME="${APP_VER}-dev.${APP_BUILD_NUMBER}+${APP_BUILD_SHA}"
           gradle -p android assembleRelease --no-daemon \
             -PversionName="$VERSION_NAME" \
             -PversionCode="$APP_BUILD_NUMBER"
@@ -120,7 +115,6 @@ jobs:
           path: dist/My-Rust-TV-android-arm64.apk
 
       - name: Move rolling android-latest tag
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         shell: bash
         run: |
           git config user.name "github-actions[bot]"
@@ -129,7 +123,6 @@ jobs:
           git push -f origin refs/tags/android-latest
 
       - name: Publish rolling android-latest Release
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: android-latest
@@ -140,11 +133,4 @@ jobs:
             - 版本：`v${{ env.APP_VER }}-dev.${{ env.APP_BUILD_NUMBER }}+${{ env.APP_BUILD_SHA }}`
             - 提交：`${{ github.sha }}`
             - 架构：`arm64-v8a`
-          files: dist/My-Rust-TV-android-arm64.apk
-
-      - name: Attach APK to versioned Release
-        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.ref_name }}
           files: dist/My-Rust-TV-android-arm64.apk

@@ -886,10 +886,8 @@ impl MyRustTvApp {
                             for (idx, line) in self.config.ema.lines.iter_mut().enumerate() {
                                 ui.horizontal(|ui| {
                                     changed |= ui.checkbox(&mut line.enabled, "").changed();
-                                    let (crect, cresp) = ui.allocate_exact_size(
-                                        Vec2::splat(14.0),
-                                        Sense::click(),
-                                    );
+                                    let (crect, cresp) =
+                                        ui.allocate_exact_size(Vec2::splat(14.0), Sense::click());
                                     ui.painter().rect_filled(
                                         crect,
                                         Rounding::same(3.0),
@@ -919,10 +917,8 @@ impl MyRustTvApp {
                                         changed = true;
                                     }
                                     if can_remove {
-                                        let (drect, dresp) = ui.allocate_exact_size(
-                                            Vec2::splat(18.0),
-                                            Sense::click(),
-                                        );
+                                        let (drect, dresp) = ui
+                                            .allocate_exact_size(Vec2::splat(18.0), Sense::click());
                                         if dresp.hovered() {
                                             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                                         }

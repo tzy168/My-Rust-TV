@@ -185,9 +185,11 @@ pub fn draw_ema_hud(
     if series.is_empty() {
         return;
     }
-    let Some(candle_idx) = hud_candle
-        .and_then(|hc| candles.binary_search_by_key(&hc.open_time, |c| c.open_time).ok())
-    else {
+    let Some(candle_idx) = hud_candle.and_then(|hc| {
+        candles
+            .binary_search_by_key(&hc.open_time, |c| c.open_time)
+            .ok()
+    }) else {
         return;
     };
 

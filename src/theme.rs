@@ -356,9 +356,7 @@ pub fn underline_tab(ui: &mut Ui, label: &str, selected: bool, p: &ThemePalette)
     let text_size = galley.size();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(text_size.x + 14.0, 28.0), Sense::click());
     if ui.is_rect_visible(rect) {
-        let fg = if selected {
-            p.text_primary
-        } else if resp.hovered() {
+        let fg = if selected || resp.hovered() {
             p.text_primary
         } else {
             p.text_secondary
