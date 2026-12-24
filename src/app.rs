@@ -1,7 +1,7 @@
 use crate::binance::{spawn_exit_ip_check, BinanceFeed, ExitIpState};
 use crate::chart::{
     render_chart, ChartInteractionState, ChartTradeAction, EmaLine, FvgMitigationMode,
-    FvgThresholdMode, PaSensitivity, MAX_EMA_LINES,
+    FvgThresholdMode, PaRiskReward, PaSensitivity, MAX_EMA_LINES,
 };
 use crate::clipboard::copy_text;
 use crate::drawing::{DrawingStore, ToolKind};
@@ -1054,6 +1054,39 @@ impl MyRustTvApp {
                                             "显示待回踩突破位",
                                         )
                                         .changed();
+                                });
+                            }
+                            changed |= ui
+                                .checkbox(
+                                    &mut self.config.pa.show_trade_plan,
+                                    "显示参考入场 / 止损 / 目标",
+                                )
+                                .changed();
+                            if self.config.pa.show_trade_plan {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(14.0);
+                                    ui.label(
+                                        RichText::new("盈亏比")
+                                            .size(11.0)
+                                            .color(palette.text_secondary),
+                                    );
+                                    for (rr, label) in [
+                                        (PaRiskReward::R1_5, "1:1.5"),
+                                        (PaRiskReward::R2, "1:2"),
+                                        (PaRiskReward::R3, "1:3"),
+                                    ] {
+                                        if ui
+                                            .selectable_label(
+                                                self.config.pa.risk_reward == rr,
+                                                label,
+                                            )
+                                            .clicked()
+                                            && self.config.pa.risk_reward != rr
+                                        {
+                                            self.config.pa.risk_reward = rr;
+                                            changed = true;
+                                        }
+                                    }
                                 });
                             }
                             ui.separator();

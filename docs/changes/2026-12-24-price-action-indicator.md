@@ -36,3 +36,5 @@
 
 - **2026-12-24 15:54 (+08:00)**：修复空心 K 线比实心 K 线偏宽的问题（`src/chart/render.rs`）。`egui 0.29` 的 `rect_stroke` 默认居中描边会向外扩张半个线宽；现统一空心边框线宽为 `1.0px` 并向内收缩 `0.5px` 绘制，同时将空心最小实体高度阈值调整为 `3.0px`，确保空心阳线外轮廓与实心 K 线严格等宽等高且内部留白清晰。
 - **2026-12-24 15:57 (+08:00)**：将项目版本号统一升级至 `1.1.0`（`Cargo.toml`、`Cargo.lock`、`android/rust/Cargo.toml`、`android/app/build.gradle`、`installer/my-rust-tv.iss`、`scripts/install-desktop.sh`），发布 `v1.1.0`。
+- **2026-12-24 16:20 (+08:00)**：在 `PA` 指标中新增最新主信号（`H2 / H2·E / L2 / L2·E / BP`）的**参考入场 / 止损 / 目标位（Entry / SL / TP）可视化叠加层**（`src/chart/price_action.rs`、`src/chart/mod.rs`、`src/app.rs`）：自动基于回调/回踩结构极值留 `0.15 * ATR` 缓冲生成止损位、按可选盈亏比（`1:1.5 / 1:2 / 1:3`）计算目标位，并实时追踪是否已止盈或已止损，支持在 `PA` 下拉菜单中一键开关。
+- **2026-12-24 16:22 (+08:00)**：将项目版本号统一升级至 `1.1.1`（`Cargo.toml`、`Cargo.lock`、`android/rust/Cargo.toml`、`android/app/build.gradle`、`installer/my-rust-tv.iss`、`scripts/install-desktop.sh`），发布 `v1.1.1`。

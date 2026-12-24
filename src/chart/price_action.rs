@@ -1,7 +1,7 @@
 use crate::chart::ema::compute_ema;
 use crate::chart::render::draw_dashed_segment;
-use crate::model::Candle;
-use crate::theme::ThemePalette;
+use crate::model::{format_price, Candle};
+use crate::theme::{contrast_fg, ThemePalette};
 use crate::transform::ChartTransform;
 use egui::{Color32, FontId, Pos2, Rect, Rounding, Shape, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,34 @@ const SWING_LEFT: usize = 5;
 const SWING_RIGHT: usize = 2;
 const MAX_PULLBACK_BARS: usize = 20;
 const MAX_BO_AGE_BARS: usize = 20;
+const MAX_ACTIVE_PLAN_AGE: usize = 35;
+const MAX_CLOSED_PLAN_AGE: usize = 12;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PaRiskReward {
+    #[default]
+    R1_5,
+    R2,
+    R3,
+}
+
+impl PaRiskReward {
+    pub fn ratio(self) -> f64 {
+        match self {
+            Self::R1_5 => 1.5,
+            Self::R2 => 2.0,
+            Self::R3 => 3.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::R1_5 => "1.5R",
+            Self::R2 => "2R",
+            Self::R3 => "3R",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PaSensitivity {
@@ -65,6 +93,8 @@ pub struct PriceActionConfig {
     pub show_h1_l1: bool,
     pub show_bo_bp: bool,
     pub show_active_bo: bool,
+    pub show_trade_plan: bool,
+    pub risk_reward: PaRiskReward,
     pub sensitivity: PaSensitivity,
     pub max_hl_signals: usize,
     pub max_bo_bp: usize,
@@ -79,6 +109,8 @@ impl Default for PriceActionConfig {
             show_h1_l1: true,
             show_bo_bp: true,
             show_active_bo: true,
+            show_trade_plan: true,
+            risk_reward: PaRiskReward::R1_5,
             sensitivity: PaSensitivity::Standard,
             max_hl_signals: 16,
             max_bo_bp: 6,
@@ -139,10 +171,30 @@ pub struct BreakoutPullback {
     pub end_time: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TradePlanStatus {
+    Active,
+    TargetHit,
+    Stopped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaTradePlan {
+    pub label: &'static str,
+    pub is_long: bool,
+    pub signal_time: i64,
+    pub end_time: i64,
+    pub entry: f64,
+    pub stop: f64,
+    pub target: f64,
+    pub status: TradePlanStatus,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct PriceActionAnalysis {
     pub bar_counts: Vec<BarCountSignal>,
     pub breakouts: Vec<BreakoutPullback>,
+    pub latest_plan: Option<PaTradePlan>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +225,7 @@ impl PriceActionCache {
             self.key = None;
             self.analysis.bar_counts.clear();
             self.analysis.breakouts.clear();
+            self.analysis.latest_plan = None;
             return &self.analysis;
         };
         let next_key = CacheKey {
@@ -217,7 +270,17 @@ struct ActiveBreakout {
     bo_time: i64,
     bo_anchor: f64,
     bo_extreme: f64,
+    pb_extreme: f64,
     touched: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PlanCandidate {
+    idx: usize,
+    label: &'static str,
+    is_long: bool,
+    entry: f64,
+    stop: f64,
 }
 
 #[derive(Default)]
@@ -379,6 +442,7 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
 
     let mut raw_counts: Vec<BarCountSignal> = Vec::new();
     let mut raw_breakouts: Vec<BreakoutPullback> = Vec::new();
+    let mut latest_candidate: Option<PlanCandidate> = None;
 
     for i in 1..candles.len() {
         let c = candles[i];
@@ -489,6 +553,16 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                                         anchor_price: c.low,
                                         near_ema,
                                     });
+                                    let entry = c.close;
+                                    let stop =
+                                        (bull_pb.pb_extreme - 0.15 * atr).min(entry - 0.25 * atr);
+                                    latest_candidate = Some(PlanCandidate {
+                                        idx: i,
+                                        label: if near_ema { "H2·E" } else { "H2" },
+                                        is_long: true,
+                                        entry,
+                                        stop,
+                                    });
                                 }
                                 bull_pb.reset_pullback();
                             }
@@ -565,6 +639,16 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                                         anchor_price: c.high,
                                         near_ema,
                                     });
+                                    let entry = c.close;
+                                    let stop =
+                                        (bear_pb.pb_extreme + 0.15 * atr).max(entry + 0.25 * atr);
+                                    latest_candidate = Some(PlanCandidate {
+                                        idx: i,
+                                        label: if near_ema { "L2·E" } else { "L2" },
+                                        is_long: false,
+                                        entry,
+                                        stop,
+                                    });
                                 }
                                 bear_pb.reset_pullback();
                             }
@@ -601,6 +685,7 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                     active_bull_bo = None;
                 } else {
                     bo.bo_extreme = bo.bo_extreme.max(c.high);
+                    bo.pb_extreme = bo.pb_extreme.min(c.low);
                     let touched_level = c.low <= bo.level + 0.45 * atr;
                     let touched_ema = config.ema_filter
                         && ema_now.is_some_and(|ev| {
@@ -626,6 +711,20 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                             bp_anchor: Some(c.low),
                             end_time: c.open_time,
                         });
+                        let entry = c.close;
+                        let stop =
+                            (bo.pb_extreme.min(bo.level) - 0.15 * atr).min(entry - 0.25 * atr);
+                        let label = match latest_candidate {
+                            Some(prev_c) if prev_c.idx == i && prev_c.is_long => "H2+BP",
+                            _ => "BP",
+                        };
+                        latest_candidate = Some(PlanCandidate {
+                            idx: i,
+                            label,
+                            is_long: true,
+                            entry,
+                            stop,
+                        });
                         active_bull_bo = None;
                     } else {
                         active_bull_bo = Some(bo);
@@ -642,6 +741,7 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                     active_bear_bo = None;
                 } else {
                     bo.bo_extreme = bo.bo_extreme.min(c.low);
+                    bo.pb_extreme = bo.pb_extreme.max(c.high);
                     let touched_level = c.high >= bo.level - 0.45 * atr;
                     let touched_ema = config.ema_filter
                         && ema_now.is_some_and(|ev| {
@@ -666,6 +766,20 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                             bp_time: Some(c.open_time),
                             bp_anchor: Some(c.high),
                             end_time: c.open_time,
+                        });
+                        let entry = c.close;
+                        let stop =
+                            (bo.pb_extreme.max(bo.level) + 0.15 * atr).max(entry + 0.25 * atr);
+                        let label = match latest_candidate {
+                            Some(prev_c) if prev_c.idx == i && !prev_c.is_long => "L2+BP",
+                            _ => "BP",
+                        };
+                        latest_candidate = Some(PlanCandidate {
+                            idx: i,
+                            label,
+                            is_long: false,
+                            entry,
+                            stop,
                         });
                         active_bear_bo = None;
                     } else {
@@ -697,6 +811,7 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                         bo_time: c.open_time,
                         bo_anchor: c.high,
                         bo_extreme: c.high,
+                        pb_extreme: c.low,
                         touched: false,
                     });
                 }
@@ -725,6 +840,7 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                         bo_time: c.open_time,
                         bo_anchor: c.low,
                         bo_extreme: c.low,
+                        pb_extreme: c.high,
                         touched: false,
                     });
                 }
@@ -762,9 +878,268 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
         raw_breakouts.drain(..drop_n);
     }
 
+    // 评估最新主信号的交易参考计划（入场 / 止损 / 目标）
+    if config.show_trade_plan {
+        if let Some(cand) = latest_candidate {
+            let rr = config.risk_reward.ratio();
+            let risk = (cand.entry - cand.stop).abs();
+            if risk > 1e-9 {
+                let target = if cand.is_long {
+                    cand.entry + risk * rr
+                } else {
+                    cand.entry - risk * rr
+                };
+                let mut status = TradePlanStatus::Active;
+                let mut end_idx = candles.len() - 1;
+                for (k, bar) in candles.iter().enumerate().skip(cand.idx + 1) {
+                    let hit_stop = if cand.is_long {
+                        bar.low <= cand.stop
+                    } else {
+                        bar.high >= cand.stop
+                    };
+                    let hit_target = if cand.is_long {
+                        bar.high >= target
+                    } else {
+                        bar.low <= target
+                    };
+                    if hit_stop {
+                        status = TradePlanStatus::Stopped;
+                        end_idx = k;
+                        break;
+                    }
+                    if hit_target {
+                        status = TradePlanStatus::TargetHit;
+                        end_idx = k;
+                        break;
+                    }
+                }
+                let last_idx = candles.len() - 1;
+                let keep = match status {
+                    TradePlanStatus::Active => {
+                        last_idx.saturating_sub(cand.idx) <= MAX_ACTIVE_PLAN_AGE
+                    }
+                    TradePlanStatus::TargetHit | TradePlanStatus::Stopped => {
+                        last_idx.saturating_sub(end_idx) <= MAX_CLOSED_PLAN_AGE
+                    }
+                };
+                if keep {
+                    analysis.latest_plan = Some(PaTradePlan {
+                        label: cand.label,
+                        is_long: cand.is_long,
+                        signal_time: candles[cand.idx].open_time,
+                        end_time: candles[end_idx].open_time,
+                        entry: cand.entry,
+                        stop: cand.stop,
+                        target,
+                        status,
+                    });
+                }
+            }
+        }
+    }
+
     analysis.bar_counts = raw_counts;
     analysis.breakouts = raw_breakouts;
     analysis
+}
+
+fn draw_plan_tag(
+    painter: &egui::Painter,
+    anchor_x: f32,
+    y: f32,
+    text: &str,
+    bg: Color32,
+    plot_rect: Rect,
+) {
+    if y < plot_rect.top() + 8.0 || y > plot_rect.bottom() - 8.0 {
+        return;
+    }
+    let galley = painter.layout_no_wrap(
+        text.to_string(),
+        FontId::proportional(10.0),
+        Color32::PLACEHOLDER,
+    );
+    let w = galley.size().x + 10.0;
+    let h = 15.5_f32;
+    let right = anchor_x.min(plot_rect.right() - 4.0);
+    let left = (right - w).max(plot_rect.left() + 4.0);
+    let rect = Rect::from_min_size(Pos2::new(left, y - h * 0.5), Vec2::new(w, h));
+    painter.rect_filled(rect, Rounding::same(3.0), bg);
+    painter.galley(
+        Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        contrast_fg(bg),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_trade_plan_overlay(
+    painter: &egui::Painter,
+    plot_rect: Rect,
+    transform: &ChartTransform,
+    interval_ms: i64,
+    plan: &PaTradePlan,
+    rr: PaRiskReward,
+    is_dark: bool,
+    palette: &ThemePalette,
+) {
+    let ext_bars = if plan.status == TradePlanStatus::Active {
+        5.0
+    } else {
+        1.5
+    };
+    let end_t = plan.end_time as f64 + interval_ms as f64 * ext_bars;
+    let start_t = plan.signal_time as f64;
+    if end_t < transform.viewport.t_min || start_t > transform.viewport.t_max {
+        return;
+    }
+
+    let x1 = transform.time_to_x(start_t).max(plot_rect.left());
+    let x2 = transform.time_to_x(end_t).min(plot_rect.right());
+    if x2 <= x1 + 4.0 {
+        return;
+    }
+
+    let y_entry = transform.price_to_y(plan.entry);
+    let y_stop = transform.price_to_y(plan.stop);
+    let y_target = transform.price_to_y(plan.target);
+
+    let (tp_alpha, sl_alpha, line_alpha) = if plan.status == TradePlanStatus::Active {
+        if is_dark {
+            (24u8, 22u8, 200u8)
+        } else {
+            (20u8, 18u8, 210u8)
+        }
+    } else if is_dark {
+        (13u8, 12u8, 130u8)
+    } else {
+        (12u8, 11u8, 135u8)
+    };
+
+    let tp_rect = Rect::from_min_max(
+        Pos2::new(x1, y_entry.min(y_target)),
+        Pos2::new(x2, y_entry.max(y_target)),
+    )
+    .intersect(plot_rect);
+    if tp_rect.is_positive() {
+        painter.rect_filled(
+            tp_rect,
+            0.0,
+            Color32::from_rgba_unmultiplied(
+                palette.bull.r(),
+                palette.bull.g(),
+                palette.bull.b(),
+                tp_alpha,
+            ),
+        );
+    }
+
+    let sl_rect = Rect::from_min_max(
+        Pos2::new(x1, y_entry.min(y_stop)),
+        Pos2::new(x2, y_entry.max(y_stop)),
+    )
+    .intersect(plot_rect);
+    if sl_rect.is_positive() {
+        painter.rect_filled(
+            sl_rect,
+            0.0,
+            Color32::from_rgba_unmultiplied(
+                palette.bear.r(),
+                palette.bear.g(),
+                palette.bear.b(),
+                sl_alpha,
+            ),
+        );
+    }
+
+    let tp_col = Color32::from_rgba_unmultiplied(
+        palette.bull.r(),
+        palette.bull.g(),
+        palette.bull.b(),
+        line_alpha,
+    );
+    let sl_col = Color32::from_rgba_unmultiplied(
+        palette.bear.r(),
+        palette.bear.g(),
+        palette.bear.b(),
+        line_alpha,
+    );
+    let entry_col = Color32::from_rgba_unmultiplied(
+        palette.accent.r(),
+        palette.accent.g(),
+        palette.accent.b(),
+        line_alpha,
+    );
+
+    if y_target >= plot_rect.top() && y_target <= plot_rect.bottom() {
+        painter.line_segment(
+            [Pos2::new(x1, y_target), Pos2::new(x2, y_target)],
+            Stroke::new(1.0_f32, tp_col),
+        );
+    }
+    if y_stop >= plot_rect.top() && y_stop <= plot_rect.bottom() {
+        painter.line_segment(
+            [Pos2::new(x1, y_stop), Pos2::new(x2, y_stop)],
+            Stroke::new(1.0_f32, sl_col),
+        );
+    }
+    if y_entry >= plot_rect.top() && y_entry <= plot_rect.bottom() {
+        draw_dashed_segment(
+            painter,
+            Pos2::new(x1, y_entry),
+            Pos2::new(x2, y_entry),
+            Stroke::new(1.0_f32, entry_col),
+            4.0,
+            3.0,
+        );
+    }
+
+    // 价位标签（右对齐贴框内侧，避免在小屏或靠右时被裁剪）
+    let dir_txt = if plan.is_long { "做多" } else { "做空" };
+    let tp_prefix = if plan.status == TradePlanStatus::TargetHit {
+        "已止盈".to_string()
+    } else {
+        format!("TP {}", rr.label())
+    };
+    let sl_prefix = if plan.status == TradePlanStatus::Stopped {
+        "已止损"
+    } else {
+        "SL"
+    };
+
+    let tag_x = x2 - 2.0;
+    let min_gap = 16.5_f32;
+    draw_plan_tag(
+        painter,
+        tag_x,
+        y_entry,
+        &format!("{dir_txt} {} · {}", plan.label, format_price(plan.entry)),
+        entry_col,
+        plot_rect,
+    );
+    if (y_target - y_entry).abs() >= min_gap {
+        draw_plan_tag(
+            painter,
+            tag_x,
+            y_target,
+            &format!("{tp_prefix} · {}", format_price(plan.target)),
+            tp_col,
+            plot_rect,
+        );
+    }
+    if (y_stop - y_entry).abs() >= min_gap {
+        draw_plan_tag(
+            painter,
+            tag_x,
+            y_stop,
+            &format!("{sl_prefix} · {}", format_price(plan.stop)),
+            sl_col,
+            plot_rect,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -880,7 +1255,10 @@ pub fn draw_price_action(
     }
 
     let analysis = cache.get_or_compute(candles, config);
-    if analysis.bar_counts.is_empty() && analysis.breakouts.is_empty() {
+    if analysis.bar_counts.is_empty()
+        && analysis.breakouts.is_empty()
+        && analysis.latest_plan.is_none()
+    {
         return;
     }
 
@@ -889,6 +1267,22 @@ pub fn draw_price_action(
     let p_min = transform.viewport.p_min;
     let p_max = transform.viewport.p_max;
     let is_dark = palette.plot_bg.r() < 128;
+
+    // 0. 绘制最新主信号的参考入场 / 止损 / 目标区带（置于信号标签之下）
+    if config.show_trade_plan {
+        if let Some(plan) = &analysis.latest_plan {
+            draw_trade_plan_overlay(
+                painter,
+                plot_rect,
+                transform,
+                interval_ms,
+                plan,
+                config.risk_reward,
+                is_dark,
+                palette,
+            );
+        }
+    }
 
     let candle_px = (transform.time_to_x(interval_ms as f64) - transform.time_to_x(0.0)).abs();
     let hide_minor_labels = candle_px < 2.8;
@@ -1224,5 +1618,45 @@ mod tests {
         let first_len = cache.get_or_compute(&candles, &cfg).bar_counts.len();
         let second_len = cache.get_or_compute(&candles, &cfg).bar_counts.len();
         assert_eq!(first_len, second_len);
+    }
+
+    #[test]
+    fn test_latest_trade_plan_generated_for_h2_and_tracks_target_hit() {
+        let mut candles: Vec<Candle> = (0..26)
+            .map(|i| {
+                let base = 100.0 + i as f64 * 1.2;
+                c(i, base, base + 1.4, base - 0.3, base + 1.1)
+            })
+            .collect();
+        candles.push(c(26, 131.0, 131.1, 129.4, 129.6));
+        candles.push(c(27, 129.6, 129.8, 128.5, 128.8));
+        candles.push(c(28, 128.8, 130.3, 128.7, 130.1));
+        candles.push(c(29, 130.1, 130.2, 128.2, 128.6));
+        candles.push(c(30, 128.6, 130.9, 128.5, 130.7)); // H2 @ close=130.7
+
+        let cfg = PriceActionConfig {
+            enabled: true,
+            ema_filter: true,
+            show_trade_plan: true,
+            risk_reward: PaRiskReward::R1_5,
+            show_bo_bp: false,
+            ..Default::default()
+        };
+
+        let out = detect_price_action(&candles, &cfg);
+        let plan = out.latest_plan.expect("expected active trade plan for H2");
+        assert!(plan.is_long);
+        assert_eq!(plan.status, TradePlanStatus::Active);
+        assert!((plan.entry - 130.7).abs() < 1e-9);
+        assert!(plan.stop < 128.2);
+        let expected_tp = plan.entry + (plan.entry - plan.stop) * 1.5;
+        assert!((plan.target - expected_tp).abs() < 1e-9);
+
+        // 追加一根直接突破目标价的阳线 -> 状态应变为 TargetHit
+        candles.push(c(31, 130.7, plan.target + 1.0, 130.5, plan.target + 0.5));
+        let out_hit = detect_price_action(&candles, &cfg);
+        let hit_plan = out_hit.latest_plan.expect("expected closed trade plan");
+        assert_eq!(hit_plan.status, TradePlanStatus::TargetHit);
+        assert_eq!(hit_plan.end_time, candles[31].open_time);
     }
 }
