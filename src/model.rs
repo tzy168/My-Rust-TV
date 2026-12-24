@@ -407,6 +407,7 @@ mod tests {
         assert_eq!(cfg.ema.lines[0].period, 20);
         assert!(!cfg.pa.enabled);
         assert!(cfg.pa.ema_filter);
+        assert!(cfg.pa.show_gap_bar);
 
         let updated = AppConfig {
             theme: ThemeMode::Light,

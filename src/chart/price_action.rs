@@ -13,6 +13,10 @@ const SWING_LEFT: usize = 5;
 const SWING_RIGHT: usize = 2;
 const MAX_PULLBACK_BARS: usize = 20;
 const MAX_BO_AGE_BARS: usize = 20;
+const GAP_BAR_MIN_STREAK: usize = 20;
+const MAX_GAP_WAIT_BARS: usize = 8;
+const MAX_GAP_BAR_SIGNALS: usize = 12;
+const MAX_GAP_LINE_AGE: usize = 30;
 const MAX_ACTIVE_PLAN_AGE: usize = 35;
 const MAX_CLOSED_PLAN_AGE: usize = 12;
 
@@ -82,6 +86,30 @@ impl PaSensitivity {
             Self::Strict => 0.58,
         }
     }
+
+    fn gap_touch_atr_tol(self) -> f64 {
+        match self {
+            Self::Relaxed => 0.12,
+            Self::Standard => 0.05,
+            Self::Strict => 0.0,
+        }
+    }
+
+    fn gap_breach_atr_mult(self) -> f64 {
+        match self {
+            Self::Relaxed => 1.05,
+            Self::Standard => 0.85,
+            Self::Strict => 0.65,
+        }
+    }
+
+    fn gap_confirm_close_pos(self) -> f64 {
+        match self {
+            Self::Relaxed => 0.45,
+            Self::Standard => 0.52,
+            Self::Strict => 0.60,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +121,7 @@ pub struct PriceActionConfig {
     pub show_h1_l1: bool,
     pub show_bo_bp: bool,
     pub show_active_bo: bool,
+    pub show_gap_bar: bool,
     pub show_trade_plan: bool,
     pub risk_reward: PaRiskReward,
     pub sensitivity: PaSensitivity,
@@ -109,6 +138,7 @@ impl Default for PriceActionConfig {
             show_h1_l1: true,
             show_bo_bp: true,
             show_active_bo: true,
+            show_gap_bar: true,
             show_trade_plan: true,
             risk_reward: PaRiskReward::R1_5,
             sensitivity: PaSensitivity::Standard,
@@ -172,6 +202,28 @@ pub struct BreakoutPullback {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GapBarStatus {
+    /// 价格仍在 EMA20 单侧连续运行 >= 20 根，等待首次回踩 EMA20
+    Brewing,
+    /// 已首次触碰 EMA20，等待顺势确认 K 线
+    Touching,
+    /// 已回踩 EMA20 并确认顺势恢复（正式 20GB 信号）
+    Confirmed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GapBarSignal {
+    pub is_bull: bool,
+    pub streak_bars: usize,
+    pub extreme_time: i64,
+    pub prior_extreme: f64,
+    pub signal_time: i64,
+    pub anchor_price: f64,
+    pub end_time: i64,
+    pub status: GapBarStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TradePlanStatus {
     Active,
     TargetHit,
@@ -194,6 +246,7 @@ pub struct PaTradePlan {
 pub struct PriceActionAnalysis {
     pub bar_counts: Vec<BarCountSignal>,
     pub breakouts: Vec<BreakoutPullback>,
+    pub gap_bars: Vec<GapBarSignal>,
     pub latest_plan: Option<PaTradePlan>,
 }
 
@@ -225,6 +278,7 @@ impl PriceActionCache {
             self.key = None;
             self.analysis.bar_counts.clear();
             self.analysis.breakouts.clear();
+            self.analysis.gap_bars.clear();
             self.analysis.latest_plan = None;
             return &self.analysis;
         };
@@ -281,6 +335,233 @@ struct PlanCandidate {
     is_long: bool,
     entry: f64,
     stop: f64,
+}
+
+#[derive(Default)]
+struct GapStreakTracker {
+    streak: usize,
+    extreme: f64,
+    extreme_time: i64,
+}
+
+impl GapStreakTracker {
+    fn reset(&mut self) {
+        self.streak = 0;
+        self.extreme = 0.0;
+        self.extreme_time = 0;
+    }
+
+    fn push(&mut self, price: f64, time: i64, is_bull: bool) {
+        if self.streak == 0
+            || (is_bull && price > self.extreme)
+            || (!is_bull && price < self.extreme)
+        {
+            self.extreme = price;
+            self.extreme_time = time;
+        }
+        self.streak += 1;
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingGapBar {
+    streak_bars: usize,
+    extreme_time: i64,
+    prior_extreme: f64,
+    touch_idx: usize,
+    touch_time: i64,
+    touch_anchor: f64,
+    pb_extreme: f64,
+    wrong_side_closes: u8,
+}
+
+fn merge_gap_plan_label(prev: Option<PlanCandidate>, idx: usize, is_long: bool) -> &'static str {
+    match prev {
+        Some(p) if p.idx == idx && p.is_long == is_long => match p.label {
+            "H2" | "H2·E" => "20GB+H2",
+            "L2" | "L2·E" => "20GB+L2",
+            "BP" => "20GB+BP",
+            _ => "20GB+共振",
+        },
+        _ => "20GB",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_gap_bar_side(
+    is_bull: bool,
+    i: usize,
+    c: Candle,
+    prev: Candle,
+    ev: f64,
+    atr: f64,
+    sens: PaSensitivity,
+    streak: &mut GapStreakTracker,
+    pending: &mut Option<PendingGapBar>,
+) -> Option<(GapBarSignal, f64)> {
+    let range = (c.high - c.low).max(1e-12);
+    let is_gap_bar = if is_bull { c.low > ev } else { c.high < ev };
+    let extreme_px = if is_bull { c.high } else { c.low };
+    let pb_px = if is_bull { c.low } else { c.high };
+    let wrong_side = if is_bull { c.close < ev } else { c.close > ev };
+    let breach_mult = sens.gap_breach_atr_mult();
+    let deep_breach = if is_bull {
+        c.close < ev - breach_mult * atr
+    } else {
+        c.close > ev + breach_mult * atr
+    };
+    let close_pos = if is_bull {
+        (c.close - c.low) / range
+    } else {
+        (c.high - c.close) / range
+    };
+    let same_dir_body = if is_bull {
+        c.close > c.open
+    } else {
+        c.close < c.open
+    };
+    let wrong_side_limit: u8 = if sens == PaSensitivity::Strict { 2 } else { 3 };
+
+    if let Some(mut p) = *pending {
+        if is_gap_bar {
+            streak.push(extreme_px, c.open_time, is_bull);
+        } else {
+            streak.reset();
+        }
+
+        let age = i.saturating_sub(p.touch_idx);
+        p.pb_extreme = if is_bull {
+            p.pb_extreme.min(c.low)
+        } else {
+            p.pb_extreme.max(c.high)
+        };
+        if wrong_side {
+            p.wrong_side_closes = p.wrong_side_closes.saturating_add(1);
+        } else {
+            p.wrong_side_closes = 0;
+        }
+
+        if age > MAX_GAP_WAIT_BARS || deep_breach || p.wrong_side_closes >= wrong_side_limit {
+            *pending = None;
+            return None;
+        }
+
+        let close_ok = if is_bull {
+            if sens == PaSensitivity::Relaxed {
+                c.close >= ev - 0.12 * atr
+            } else {
+                c.close > ev
+            }
+        } else if sens == PaSensitivity::Relaxed {
+            c.close <= ev + 0.12 * atr
+        } else {
+            c.close < ev
+        };
+        let broke_prev = if is_bull {
+            c.high > prev.high && is_bull_signal_quality(c)
+        } else {
+            c.low < prev.low && is_bear_signal_quality(c)
+        };
+        let resume = (same_dir_body && close_pos >= sens.gap_confirm_close_pos())
+            || (sens != PaSensitivity::Strict && broke_prev);
+
+        if close_ok && resume {
+            *pending = None;
+            streak.reset();
+            let sig = GapBarSignal {
+                is_bull,
+                streak_bars: p.streak_bars,
+                extreme_time: p.extreme_time,
+                prior_extreme: p.prior_extreme,
+                signal_time: c.open_time,
+                anchor_price: pb_px,
+                end_time: c.open_time,
+                status: GapBarStatus::Confirmed,
+            };
+            return Some((sig, p.pb_extreme));
+        }
+
+        let passed_extreme = if is_bull {
+            c.high > p.prior_extreme
+        } else {
+            c.low < p.prior_extreme
+        };
+        *pending = if passed_extreme { None } else { Some(p) };
+        return None;
+    }
+
+    // 尚未处于回踩观察期：判断是否满足 >=20 根均线缺口后的首次回踩 EMA20
+    let exact_touch = !is_gap_bar;
+    let pb_depth = if is_bull {
+        streak.extreme - c.low
+    } else {
+        c.high - streak.extreme
+    };
+    let tol = sens.gap_touch_atr_tol();
+    let dist_to_ema = if is_bull { c.low - ev } else { ev - c.high };
+    let moved_toward_ema = if is_bull {
+        c.low < prev.low
+    } else {
+        c.high > prev.high
+    };
+    let near_touch = !exact_touch
+        && tol > 0.0
+        && dist_to_ema <= tol * atr
+        && moved_toward_ema
+        && pb_depth >= 0.65 * atr;
+
+    if streak.streak >= GAP_BAR_MIN_STREAK
+        && ((exact_touch && pb_depth >= 0.25 * atr) || near_touch)
+    {
+        let p = PendingGapBar {
+            streak_bars: streak.streak,
+            extreme_time: streak.extreme_time,
+            prior_extreme: streak.extreme,
+            touch_idx: i,
+            touch_time: c.open_time,
+            touch_anchor: pb_px,
+            pb_extreme: pb_px,
+            wrong_side_closes: u8::from(wrong_side),
+        };
+        if exact_touch {
+            streak.reset();
+        } else {
+            streak.push(extreme_px, c.open_time, is_bull);
+        }
+
+        if deep_breach {
+            return None;
+        }
+
+        let close_right_side = if is_bull { c.close > ev } else { c.close < ev };
+        let body_bounce = same_dir_body && close_pos >= sens.gap_confirm_close_pos();
+        let pin_bounce = sens != PaSensitivity::Strict && close_pos >= 0.68 && range >= 0.35 * atr;
+
+        if close_right_side && (body_bounce || pin_bounce) {
+            streak.reset();
+            let sig = GapBarSignal {
+                is_bull,
+                streak_bars: p.streak_bars,
+                extreme_time: p.extreme_time,
+                prior_extreme: p.prior_extreme,
+                signal_time: c.open_time,
+                anchor_price: pb_px,
+                end_time: c.open_time,
+                status: GapBarStatus::Confirmed,
+            };
+            return Some((sig, p.pb_extreme));
+        }
+
+        *pending = Some(p);
+        return None;
+    }
+
+    if is_gap_bar {
+        streak.push(extreme_px, c.open_time, is_bull);
+    } else {
+        streak.reset();
+    }
+    None
 }
 
 #[derive(Default)]
@@ -418,8 +699,9 @@ fn is_bear_signal_quality(c: Candle) -> bool {
 /// 扫描 K 线序列，识别 Al Brooks Price Action 核心结构：
 /// - H1/H2（多头回调数 K 线买点）与 L1/L2（空头反弹数 K 线卖点）
 /// - 突破回调（BO/BP：强突破前波段高低点 → 回踩测试突破位 → 顺势恢复）
+/// - 20 根均线缺口（20GB：连续 ≥20 根不碰 EMA20 后首次回踩 EMA20 的高胜率顺势信号）
 ///
-/// 当 `config.ema_filter` 开启时，结合 EMA20 方向与斜率过滤逆势噪声信号。
+/// 当 `config.ema_filter` 开启时，结合 EMA20 方向与斜率过滤 H/L 与 BO/BP 的逆势噪声信号。
 pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> PriceActionAnalysis {
     let mut analysis = PriceActionAnalysis::default();
     if candles.len() < 10 {
@@ -439,9 +721,14 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
     let mut last_swing_low: Option<SwingPoint> = None;
     let mut active_bull_bo: Option<ActiveBreakout> = None;
     let mut active_bear_bo: Option<ActiveBreakout> = None;
+    let mut bull_gap_streak = GapStreakTracker::default();
+    let mut bear_gap_streak = GapStreakTracker::default();
+    let mut pending_bull_gb: Option<PendingGapBar> = None;
+    let mut pending_bear_gb: Option<PendingGapBar> = None;
 
     let mut raw_counts: Vec<BarCountSignal> = Vec::new();
     let mut raw_breakouts: Vec<BreakoutPullback> = Vec::new();
+    let mut raw_gap_bars: Vec<(usize, GapBarSignal)> = Vec::new();
     let mut latest_candidate: Option<PlanCandidate> = None;
 
     for i in 1..candles.len() {
@@ -846,6 +1133,60 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                 }
             }
         }
+
+        // ------------------------------------------------------------------
+        // 4. 20 根 K 线均线缺口（20 Gap Bar / 20GB）检测
+        // ------------------------------------------------------------------
+        if config.show_gap_bar {
+            if let Some(ev) = ema_now {
+                if let Some((sig, pb_extreme)) = step_gap_bar_side(
+                    true,
+                    i,
+                    c,
+                    prev,
+                    ev,
+                    atr,
+                    sens,
+                    &mut bull_gap_streak,
+                    &mut pending_bull_gb,
+                ) {
+                    raw_gap_bars.push((i, sig));
+                    let entry = c.close;
+                    let stop = (pb_extreme - 0.15 * atr).min(entry - 0.25 * atr);
+                    let label = merge_gap_plan_label(latest_candidate, i, true);
+                    latest_candidate = Some(PlanCandidate {
+                        idx: i,
+                        label,
+                        is_long: true,
+                        entry,
+                        stop,
+                    });
+                }
+                if let Some((sig, pb_extreme)) = step_gap_bar_side(
+                    false,
+                    i,
+                    c,
+                    prev,
+                    ev,
+                    atr,
+                    sens,
+                    &mut bear_gap_streak,
+                    &mut pending_bear_gb,
+                ) {
+                    raw_gap_bars.push((i, sig));
+                    let entry = c.close;
+                    let stop = (pb_extreme + 0.15 * atr).max(entry + 0.25 * atr);
+                    let label = merge_gap_plan_label(latest_candidate, i, false);
+                    latest_candidate = Some(PlanCandidate {
+                        idx: i,
+                        label,
+                        is_long: false,
+                        entry,
+                        stop,
+                    });
+                }
+            }
+        }
     }
 
     // 保留仍在等待回踩测试中的活跃突破位（淡虚线延伸到最新 K 线）
@@ -861,6 +1202,63 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                 bp_anchor: None,
                 end_time: last_time,
             });
+        }
+    }
+
+    // 整理已确认 20GB 的前高/前低回测参考线终点，并附加最新端活跃蓄势/回踩提示
+    let mut final_gap_bars: Vec<GapBarSignal> = Vec::new();
+    if config.show_gap_bar {
+        if raw_gap_bars.len() > MAX_GAP_BAR_SIGNALS {
+            let drop_n = raw_gap_bars.len() - MAX_GAP_BAR_SIGNALS;
+            raw_gap_bars.drain(..drop_n);
+        }
+        let last_idx = candles.len() - 1;
+        for (sig_idx, mut sig) in raw_gap_bars {
+            let limit = (sig_idx + MAX_GAP_LINE_AGE).min(last_idx);
+            let mut end_idx = limit;
+            for (k, bar) in candles.iter().enumerate().take(limit + 1).skip(sig_idx) {
+                let retested = if sig.is_bull {
+                    bar.high >= sig.prior_extreme
+                } else {
+                    bar.low <= sig.prior_extreme
+                };
+                if retested {
+                    end_idx = k;
+                    break;
+                }
+            }
+            sig.end_time = candles[end_idx].open_time;
+            final_gap_bars.push(sig);
+        }
+
+        let last_bar = candles[last_idx];
+        for (is_bull, pending, streak) in [
+            (true, pending_bull_gb, &bull_gap_streak),
+            (false, pending_bear_gb, &bear_gap_streak),
+        ] {
+            if let Some(p) = pending {
+                final_gap_bars.push(GapBarSignal {
+                    is_bull,
+                    streak_bars: p.streak_bars,
+                    extreme_time: p.extreme_time,
+                    prior_extreme: p.prior_extreme,
+                    signal_time: p.touch_time,
+                    anchor_price: p.touch_anchor,
+                    end_time: last_time,
+                    status: GapBarStatus::Touching,
+                });
+            } else if streak.streak >= GAP_BAR_MIN_STREAK {
+                final_gap_bars.push(GapBarSignal {
+                    is_bull,
+                    streak_bars: streak.streak,
+                    extreme_time: streak.extreme_time,
+                    prior_extreme: streak.extreme,
+                    signal_time: last_time,
+                    anchor_price: if is_bull { last_bar.low } else { last_bar.high },
+                    end_time: last_time,
+                    status: GapBarStatus::Brewing,
+                });
+            }
         }
     }
 
@@ -940,6 +1338,7 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
 
     analysis.bar_counts = raw_counts;
     analysis.breakouts = raw_breakouts;
+    analysis.gap_bars = final_gap_bars;
     analysis
 }
 
@@ -1173,7 +1572,14 @@ fn draw_signal_pill(
         return;
     }
 
-    let rect = Rect::from_center_size(Pos2::new(x, cy), Vec2::new(pill_w, pill_h));
+    let min_cx = plot_rect.left() + pill_w * 0.5 + 3.0;
+    let max_cx = plot_rect.right() - pill_w * 0.5 - 3.0;
+    let cx = if !emphasized && min_cx <= max_cx {
+        x.clamp(min_cx, max_cx)
+    } else {
+        x
+    };
+    let rect = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(pill_w, pill_h));
 
     if emphasized {
         let fill_alpha = if is_dark { 58u8 } else { 38u8 };
@@ -1257,6 +1663,7 @@ pub fn draw_price_action(
     let analysis = cache.get_or_compute(candles, config);
     if analysis.bar_counts.is_empty()
         && analysis.breakouts.is_empty()
+        && analysis.gap_bars.is_empty()
         && analysis.latest_plan.is_none()
     {
         return;
@@ -1296,7 +1703,127 @@ pub fn draw_price_action(
         slot
     };
 
-    // 1. 绘制突破回调 (BO / BP)
+    // 1. 绘制 20 根均线缺口 (20GB)：优先占位，与 H2/BP 同根重合时贴近 K 线显示
+    if config.show_gap_bar {
+        for sig in &analysis.gap_bars {
+            let base = if sig.is_bull {
+                palette.bull
+            } else {
+                palette.bear
+            };
+            let below = sig.is_bull;
+
+            // 前高 / 前低重新测试参考线（仅对已确认或正在回踩 EMA20 的 20GB 绘制）
+            if sig.status != GapBarStatus::Brewing {
+                let end_t = sig.end_time as f64 + interval_ms as f64 * 1.5;
+                if end_t >= t_min
+                    && (sig.extreme_time as f64) <= t_max
+                    && sig.prior_extreme >= p_min
+                    && sig.prior_extreme <= p_max
+                {
+                    let x1 = transform
+                        .time_to_x(sig.extreme_time as f64)
+                        .max(plot_rect.left());
+                    let x2 = transform.time_to_x(end_t).min(plot_rect.right());
+                    let y = transform.price_to_y(sig.prior_extreme);
+                    if x2 > x1 + 2.0 && y >= plot_rect.top() && y <= plot_rect.bottom() {
+                        let line_alpha = if sig.status == GapBarStatus::Touching {
+                            if is_dark {
+                                150u8
+                            } else {
+                                160u8
+                            }
+                        } else if is_dark {
+                            110u8
+                        } else {
+                            120u8
+                        };
+                        let line_col = Color32::from_rgba_unmultiplied(
+                            base.r(),
+                            base.g(),
+                            base.b(),
+                            line_alpha,
+                        );
+                        draw_dashed_segment(
+                            painter,
+                            Pos2::new(x1, y),
+                            Pos2::new(x2, y),
+                            Stroke::new(1.0_f32, line_col),
+                            2.5,
+                            3.0,
+                        );
+
+                        let px = transform.time_to_x(sig.extreme_time as f64);
+                        if px >= plot_rect.left() && px <= plot_rect.right() {
+                            painter.circle_filled(Pos2::new(px, y), 2.3, line_col);
+                        }
+
+                        if !hide_minor_labels && x2 - x1 >= 26.0 {
+                            let tag = if sig.is_bull { "前高" } else { "前低" };
+                            let galley = painter.layout_no_wrap(
+                                tag.to_string(),
+                                FontId::proportional(9.5),
+                                line_col,
+                            );
+                            let ty = if sig.is_bull {
+                                (y - galley.size().y - 1.5).max(plot_rect.top() + 2.0)
+                            } else {
+                                (y + 1.5).min(plot_rect.bottom() - galley.size().y - 2.0)
+                            };
+                            let tx = (x1 + 5.0).min(plot_rect.right() - galley.size().x - 3.0);
+                            if tx >= plot_rect.left() + 2.0 {
+                                painter.galley(Pos2::new(tx, ty), galley, line_col);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (sig.signal_time as f64) < t_min || (sig.signal_time as f64) > t_max {
+                continue;
+            }
+            let x = transform.time_to_x(sig.signal_time as f64);
+            let y = transform.price_to_y(sig.anchor_price);
+            match sig.status {
+                GapBarStatus::Confirmed => {
+                    let slot = next_slot(sig.signal_time, below);
+                    let label = if candle_px >= 5.0 {
+                        format!("20GB·{}", sig.streak_bars)
+                    } else {
+                        "20GB".to_string()
+                    };
+                    draw_signal_pill(
+                        painter, x, y, below, slot, &label, base, true, is_dark, plot_rect,
+                    );
+                }
+                GapBarStatus::Touching if !hide_minor_labels => {
+                    let slot = next_slot(sig.signal_time, below);
+                    draw_signal_pill(
+                        painter,
+                        x,
+                        y,
+                        below,
+                        slot,
+                        "20GB回踩",
+                        palette.warning,
+                        false,
+                        is_dark,
+                        plot_rect,
+                    );
+                }
+                GapBarStatus::Brewing if !hide_minor_labels => {
+                    let slot = next_slot(sig.signal_time, below);
+                    let label = format!("20GB蓄势·{}", sig.streak_bars);
+                    draw_signal_pill(
+                        painter, x, y, below, slot, &label, base, false, is_dark, plot_rect,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 2. 绘制突破回调 (BO / BP)
     if config.show_bo_bp {
         for bo in &analysis.breakouts {
             let is_active = bo.bp_time.is_none();
@@ -1378,7 +1905,7 @@ pub fn draw_price_action(
         }
     }
 
-    // 2. 绘制 H1 / H2 & L1 / L2
+    // 3. 绘制 H1 / H2 & L1 / L2
     for sig in &analysis.bar_counts {
         if hide_minor_labels && !sig.kind.is_major() {
             continue;
@@ -1658,5 +2185,191 @@ mod tests {
         let hit_plan = out_hit.latest_plan.expect("expected closed trade plan");
         assert_eq!(hit_plan.status, TradePlanStatus::TargetHit);
         assert_eq!(hit_plan.end_time, candles[31].open_time);
+    }
+
+    #[test]
+    fn test_detect_bull_20_gap_bar_multi_bar_pullback_and_retest() {
+        // 0..42 持续稳步上涨：从 idx=19 (首个 EMA20) 到 idx=41 共 23 根严格位于 EMA20 上方
+        let mut candles: Vec<Candle> = (0..42)
+            .map(|i| {
+                let base = 100.0 + i as f64 * 1.5;
+                c(i, base, base + 1.6, base - 0.2, base + 1.3)
+            })
+            .collect();
+        let prior_high = candles[41].high;
+        let ema_prev = *compute_ema(&candles, EMA_PERIOD).last().unwrap();
+
+        // idx 42: 温和回踩，首次触碰 EMA20（未收强阳，进入待确认观察）
+        candles.push(c(
+            42,
+            prior_high - 1.0,
+            prior_high - 0.8,
+            ema_prev - 0.2,
+            ema_prev + 0.4,
+        ));
+        // idx 43: 强阳线在 EMA20 上方恢复 -> 确认 20GB 多头信号
+        let ev42 = *compute_ema(&candles, EMA_PERIOD).last().unwrap();
+        candles.push(c(43, ev42 + 0.4, ev42 + 4.0, ev42 + 0.1, ev42 + 3.8));
+
+        let cfg = PriceActionConfig {
+            enabled: true,
+            show_h1_l1: false,
+            show_h2_l2: false,
+            show_bo_bp: false,
+            show_gap_bar: true,
+            show_trade_plan: true,
+            ..Default::default()
+        };
+
+        let out = detect_price_action(&candles, &cfg);
+        assert_eq!(out.gap_bars.len(), 1, "got {:?}", out.gap_bars);
+        let sig = out.gap_bars[0];
+        assert!(sig.is_bull);
+        assert_eq!(sig.status, GapBarStatus::Confirmed);
+        assert_eq!(sig.streak_bars, 23);
+        assert_eq!(sig.signal_time, candles[43].open_time);
+        assert!((sig.prior_extreme - prior_high).abs() < 1e-9);
+
+        let plan = out.latest_plan.expect("expected 20GB trade plan");
+        assert!(plan.is_long);
+        assert_eq!(plan.label, "20GB");
+        assert!(plan.stop < candles[42].low);
+
+        // idx 44: 顺势冲高重新测试前高 -> 前高参考线终点锁定在该根 K 线
+        candles.push(c(
+            44,
+            ev42 + 3.8,
+            prior_high + 1.0,
+            ev42 + 3.5,
+            prior_high + 0.5,
+        ));
+        let out_retest = detect_price_action(&candles, &cfg);
+        assert_eq!(out_retest.gap_bars[0].end_time, candles[44].open_time);
+    }
+
+    #[test]
+    fn test_detect_bear_20_gap_bar_single_bar_rejection() {
+        // 0..41 持续稳步下跌：idx=19..=40 共 22 根严格位于 EMA20 下方
+        let mut candles: Vec<Candle> = (0..41)
+            .map(|i| {
+                let base = 300.0 - i as f64 * 1.5;
+                c(i, base, base + 0.2, base - 1.6, base - 1.3)
+            })
+            .collect();
+        let prior_low = candles[40].low;
+        let ema_prev = *compute_ema(&candles, EMA_PERIOD).last().unwrap();
+
+        // idx 41: 单根反弹向上触碰 EMA20 后大幅回落收阴 -> 当根即确认空头 20GB
+        candles.push(c(
+            41,
+            ema_prev - 1.0,
+            ema_prev + 0.3,
+            ema_prev - 4.2,
+            ema_prev - 3.9,
+        ));
+
+        let cfg = PriceActionConfig {
+            enabled: true,
+            show_h1_l1: false,
+            show_h2_l2: false,
+            show_bo_bp: false,
+            show_gap_bar: true,
+            show_trade_plan: true,
+            ..Default::default()
+        };
+
+        let out = detect_price_action(&candles, &cfg);
+        assert_eq!(out.gap_bars.len(), 1, "got {:?}", out.gap_bars);
+        let sig = out.gap_bars[0];
+        assert!(!sig.is_bull);
+        assert_eq!(sig.status, GapBarStatus::Confirmed);
+        assert_eq!(sig.streak_bars, 22);
+        assert_eq!(sig.signal_time, candles[41].open_time);
+        assert!((sig.prior_extreme - prior_low).abs() < 1e-9);
+
+        let plan = out.latest_plan.expect("expected bear 20GB trade plan");
+        assert!(!plan.is_long);
+        assert_eq!(plan.label, "20GB");
+    }
+
+    #[test]
+    fn test_20_gap_bar_requires_20_bars_and_discards_deep_breakdown() {
+        let cfg = PriceActionConfig {
+            enabled: true,
+            show_h1_l1: false,
+            show_h2_l2: false,
+            show_bo_bp: false,
+            show_gap_bar: true,
+            ..Default::default()
+        };
+
+        // 情况 A：仅 19 根连续脱离 EMA20 (idx 19..=37)，不足 20 根不应触发
+        let mut short_run: Vec<Candle> = (0..38)
+            .map(|i| {
+                let base = 100.0 + i as f64 * 1.5;
+                c(i, base, base + 1.6, base - 0.2, base + 1.3)
+            })
+            .collect();
+        let ev_short = *compute_ema(&short_run, EMA_PERIOD).last().unwrap();
+        short_run.push(c(
+            38,
+            ev_short + 1.0,
+            ev_short + 3.8,
+            ev_short - 0.2,
+            ev_short + 3.5,
+        ));
+        assert!(
+            detect_price_action(&short_run, &cfg).gap_bars.is_empty(),
+            "19 gap bars must not trigger 20GB"
+        );
+
+        // 情况 B：满 22 根后直接大阴线深穿 EMA20 -> 属于趋势破坏，应放弃信号
+        let mut breakdown: Vec<Candle> = (0..41)
+            .map(|i| {
+                let base = 100.0 + i as f64 * 1.5;
+                c(i, base, base + 1.6, base - 0.2, base + 1.3)
+            })
+            .collect();
+        let ev_bd = *compute_ema(&breakdown, EMA_PERIOD).last().unwrap();
+        breakdown.push(c(41, ev_bd + 1.0, ev_bd + 1.2, ev_bd - 8.0, ev_bd - 7.5));
+        breakdown.push(c(42, ev_bd - 7.5, ev_bd + 1.5, ev_bd - 7.8, ev_bd + 1.2));
+        assert!(
+            detect_price_action(&breakdown, &cfg).gap_bars.is_empty(),
+            "deep breakdown through EMA20 should invalidate 20GB"
+        );
+    }
+
+    #[test]
+    fn test_20_gap_bar_live_brewing_and_touching_states() {
+        let mut candles: Vec<Candle> = (0..41)
+            .map(|i| {
+                let base = 100.0 + i as f64 * 1.5;
+                c(i, base, base + 1.6, base - 0.2, base + 1.3)
+            })
+            .collect();
+        let cfg = PriceActionConfig {
+            enabled: true,
+            show_h1_l1: false,
+            show_h2_l2: false,
+            show_bo_bp: false,
+            show_gap_bar: true,
+            show_trade_plan: true,
+            ..Default::default()
+        };
+
+        // 仍在 EMA20 上方连续运行 22 根 -> 显示 Brewing 蓄势提示，且不生成交易计划
+        let out_brew = detect_price_action(&candles, &cfg);
+        assert_eq!(out_brew.gap_bars.len(), 1);
+        assert_eq!(out_brew.gap_bars[0].status, GapBarStatus::Brewing);
+        assert_eq!(out_brew.gap_bars[0].streak_bars, 22);
+        assert!(out_brew.latest_plan.is_none());
+
+        // 追加一根首次触碰 EMA20 的阴线（尚未确认反弹）-> 转为 Touching 待确认提示
+        let ev = *compute_ema(&candles, EMA_PERIOD).last().unwrap();
+        candles.push(c(41, ev + 3.0, ev + 3.2, ev - 0.1, ev + 0.1));
+        let out_touch = detect_price_action(&candles, &cfg);
+        assert_eq!(out_touch.gap_bars.len(), 1);
+        assert_eq!(out_touch.gap_bars[0].status, GapBarStatus::Touching);
+        assert!(out_touch.latest_plan.is_none());
     }
 }

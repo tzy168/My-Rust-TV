@@ -955,9 +955,11 @@ impl MyRustTvApp {
                         },
                     );
 
-                    // Al Brooks Price Action (H1/H2, L1/L2, BO/BP + EMA20) toggle & options menu
+                    // Al Brooks Price Action (H1/H2, L1/L2, BO/BP, 20GB + EMA20) toggle & options menu
                     if pill_button(ui, "PA", self.config.pa.enabled, palette)
-                        .on_hover_text("开启 / 关闭 Price Action 结构识别 (H1/H2, L1/L2, BO/BP)")
+                        .on_hover_text(
+                            "开启 / 关闭 Price Action 结构识别 (H1/H2, L1/L2, BO/BP, 20GB)",
+                        )
                         .clicked()
                     {
                         self.config.pa.enabled = !self.config.pa.enabled;
@@ -996,156 +998,200 @@ impl MyRustTvApp {
                         &presp,
                         egui::PopupCloseBehavior::CloseOnClickOutside,
                         |ui| {
-                            ui.set_min_width(214.0);
+                            let max_popup_h = (ctx.screen_rect().height() - 60.0).max(180.0);
                             let mut changed = false;
-                            changed |= ui
-                                .checkbox(&mut self.config.pa.enabled, "启用 Price Action 识别")
-                                .changed();
-                            changed |= ui
-                                .checkbox(&mut self.config.pa.ema_filter, "结合 EMA20 趋势过滤")
-                                .changed();
-                            let ema20_visible = self.config.ema.enabled
-                                && self
-                                    .config
-                                    .ema
-                                    .lines
-                                    .iter()
-                                    .any(|l| l.enabled && l.period == 20);
-                            if self.config.pa.ema_filter && !ema20_visible {
-                                ui.horizontal(|ui| {
-                                    ui.add_space(18.0);
-                                    if ui
-                                        .small_button("同时显示 EMA20 均线")
-                                        .on_hover_text("开启 EMA20 曲线，方便对照回调位置")
-                                        .clicked()
-                                    {
-                                        self.config.ema.enabled = true;
-                                        if let Some(l) = self
+                            egui::ScrollArea::vertical()
+                                .max_height(max_popup_h)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.set_min_width(218.0);
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut self.config.pa.enabled,
+                                            "启用 Price Action 识别",
+                                        )
+                                        .changed();
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut self.config.pa.ema_filter,
+                                            "结合 EMA20 趋势过滤",
+                                        )
+                                        .changed();
+                                    let ema20_visible = self.config.ema.enabled
+                                        && self
                                             .config
                                             .ema
                                             .lines
-                                            .iter_mut()
-                                            .find(|l| l.period == 20)
-                                        {
-                                            l.enabled = true;
-                                        } else if self.config.ema.lines.len() < MAX_EMA_LINES {
-                                            self.config.ema.lines.insert(0, EmaLine::default());
-                                        }
-                                        changed = true;
+                                            .iter()
+                                            .any(|l| l.enabled && l.period == 20);
+                                    if (self.config.pa.ema_filter || self.config.pa.show_gap_bar)
+                                        && !ema20_visible
+                                    {
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(18.0);
+                                            if ui
+                                                .small_button("同时显示 EMA20 均线")
+                                                .on_hover_text("开启 EMA20 曲线，方便对照回调位置")
+                                                .clicked()
+                                            {
+                                                self.config.ema.enabled = true;
+                                                if let Some(l) = self
+                                                    .config
+                                                    .ema
+                                                    .lines
+                                                    .iter_mut()
+                                                    .find(|l| l.period == 20)
+                                                {
+                                                    l.enabled = true;
+                                                } else if self.config.ema.lines.len()
+                                                    < MAX_EMA_LINES
+                                                {
+                                                    self.config
+                                                        .ema
+                                                        .lines
+                                                        .insert(0, EmaLine::default());
+                                                }
+                                                changed = true;
+                                            }
+                                        });
                                     }
-                                });
-                            }
-                            ui.separator();
-                            changed |= ui
-                                .checkbox(&mut self.config.pa.show_h2_l2, "显示 H2 / L2 (二次回调)")
-                                .changed();
-                            changed |= ui
-                                .checkbox(&mut self.config.pa.show_h1_l1, "显示 H1 / L1 (首次回调)")
-                                .changed();
-                            changed |= ui
-                                .checkbox(&mut self.config.pa.show_bo_bp, "显示 突破回调 (BO / BP)")
-                                .changed();
-                            if self.config.pa.show_bo_bp {
-                                ui.horizontal(|ui| {
-                                    ui.add_space(14.0);
+                                    ui.separator();
                                     changed |= ui
                                         .checkbox(
-                                            &mut self.config.pa.show_active_bo,
-                                            "显示待回踩突破位",
+                                            &mut self.config.pa.show_gap_bar,
+                                            "显示 20 根均线缺口 (20GB)",
+                                        )
+                                        .on_hover_text(
+                                            "价格在 EMA20 单侧连续运行 ≥20 根后首次回踩 EMA20 的高胜率顺势信号",
                                         )
                                         .changed();
-                                });
-                            }
-                            changed |= ui
-                                .checkbox(
-                                    &mut self.config.pa.show_trade_plan,
-                                    "显示参考入场 / 止损 / 目标",
-                                )
-                                .changed();
-                            if self.config.pa.show_trade_plan {
-                                ui.horizontal(|ui| {
-                                    ui.add_space(14.0);
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut self.config.pa.show_h2_l2,
+                                            "显示 H2 / L2 (二次回调)",
+                                        )
+                                        .changed();
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut self.config.pa.show_h1_l1,
+                                            "显示 H1 / L1 (首次回调)",
+                                        )
+                                        .changed();
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut self.config.pa.show_bo_bp,
+                                            "显示 突破回调 (BO / BP)",
+                                        )
+                                        .changed();
+                                    if self.config.pa.show_bo_bp {
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(14.0);
+                                            changed |= ui
+                                                .checkbox(
+                                                    &mut self.config.pa.show_active_bo,
+                                                    "显示待回踩突破位",
+                                                )
+                                                .changed();
+                                        });
+                                    }
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut self.config.pa.show_trade_plan,
+                                            "显示参考入场 / 止损 / 目标",
+                                        )
+                                        .changed();
+                                    if self.config.pa.show_trade_plan {
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(14.0);
+                                            ui.label(
+                                                RichText::new("盈亏比")
+                                                    .size(11.0)
+                                                    .color(palette.text_secondary),
+                                            );
+                                            for (rr, label) in [
+                                                (PaRiskReward::R1_5, "1:1.5"),
+                                                (PaRiskReward::R2, "1:2"),
+                                                (PaRiskReward::R3, "1:3"),
+                                            ] {
+                                                if ui
+                                                    .selectable_label(
+                                                        self.config.pa.risk_reward == rr,
+                                                        label,
+                                                    )
+                                                    .clicked()
+                                                    && self.config.pa.risk_reward != rr
+                                                {
+                                                    self.config.pa.risk_reward = rr;
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                    }
+                                    ui.separator();
                                     ui.label(
-                                        RichText::new("盈亏比")
+                                        RichText::new("过滤强度 (ATR · 适用 5m/15m/1h)")
                                             .size(11.0)
                                             .color(palette.text_secondary),
                                     );
-                                    for (rr, label) in [
-                                        (PaRiskReward::R1_5, "1:1.5"),
-                                        (PaRiskReward::R2, "1:2"),
-                                        (PaRiskReward::R3, "1:3"),
-                                    ] {
-                                        if ui
-                                            .selectable_label(
-                                                self.config.pa.risk_reward == rr,
-                                                label,
-                                            )
-                                            .clicked()
-                                            && self.config.pa.risk_reward != rr
-                                        {
-                                            self.config.pa.risk_reward = rr;
-                                            changed = true;
+                                    ui.horizontal(|ui| {
+                                        for (mode, label) in [
+                                            (PaSensitivity::Relaxed, "宽松"),
+                                            (PaSensitivity::Standard, "标准"),
+                                            (PaSensitivity::Strict, "严格"),
+                                        ] {
+                                            if ui
+                                                .selectable_label(
+                                                    self.config.pa.sensitivity == mode,
+                                                    label,
+                                                )
+                                                .clicked()
+                                                && self.config.pa.sensitivity != mode
+                                            {
+                                                self.config.pa.sensitivity = mode;
+                                                changed = true;
+                                            }
                                         }
-                                    }
+                                    });
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new("最大显示数量")
+                                            .size(11.0)
+                                            .color(palette.text_secondary),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("H/L")
+                                                .size(11.0)
+                                                .color(palette.text_secondary),
+                                        );
+                                        changed |= ui
+                                            .add_sized(
+                                                Vec2::new(42.0, 22.0),
+                                                egui::DragValue::new(
+                                                    &mut self.config.pa.max_hl_signals,
+                                                )
+                                                .range(2..=40)
+                                                .speed(0.3),
+                                            )
+                                            .changed();
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new("BO/BP")
+                                                .size(11.0)
+                                                .color(palette.text_secondary),
+                                        );
+                                        changed |= ui
+                                            .add_sized(
+                                                Vec2::new(42.0, 22.0),
+                                                egui::DragValue::new(
+                                                    &mut self.config.pa.max_bo_bp,
+                                                )
+                                                .range(1..=20)
+                                                .speed(0.2),
+                                            )
+                                            .changed();
+                                    });
                                 });
-                            }
-                            ui.separator();
-                            ui.label(
-                                RichText::new("过滤强度 (ATR · 适用 5m/15m/1h)")
-                                    .size(11.0)
-                                    .color(palette.text_secondary),
-                            );
-                            ui.horizontal(|ui| {
-                                for (mode, label) in [
-                                    (PaSensitivity::Relaxed, "宽松"),
-                                    (PaSensitivity::Standard, "标准"),
-                                    (PaSensitivity::Strict, "严格"),
-                                ] {
-                                    if ui
-                                        .selectable_label(self.config.pa.sensitivity == mode, label)
-                                        .clicked()
-                                        && self.config.pa.sensitivity != mode
-                                    {
-                                        self.config.pa.sensitivity = mode;
-                                        changed = true;
-                                    }
-                                }
-                            });
-                            ui.add_space(2.0);
-                            ui.label(
-                                RichText::new("最大显示数量")
-                                    .size(11.0)
-                                    .color(palette.text_secondary),
-                            );
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("H/L")
-                                        .size(11.0)
-                                        .color(palette.text_secondary),
-                                );
-                                changed |= ui
-                                    .add_sized(
-                                        Vec2::new(42.0, 22.0),
-                                        egui::DragValue::new(&mut self.config.pa.max_hl_signals)
-                                            .range(2..=40)
-                                            .speed(0.3),
-                                    )
-                                    .changed();
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new("BO/BP")
-                                        .size(11.0)
-                                        .color(palette.text_secondary),
-                                );
-                                changed |= ui
-                                    .add_sized(
-                                        Vec2::new(42.0, 22.0),
-                                        egui::DragValue::new(&mut self.config.pa.max_bo_bp)
-                                            .range(1..=20)
-                                            .speed(0.2),
-                                    )
-                                    .changed();
-                            });
                             if changed {
                                 self.save_config();
                             }
