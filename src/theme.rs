@@ -106,15 +106,15 @@ impl ThemePalette {
         Self {
             plot_bg: Color32::WHITE,
             panel_bg: Color32::WHITE,
-            surface_bg: Color32::from_rgb(240, 243, 250),
+            surface_bg: Color32::from_rgb(244, 246, 251),
             input_bg: Color32::WHITE,
-            hover_bg: Color32::from_rgb(240, 243, 250),
-            active_fill: Color32::from_rgba_unmultiplied(41, 98, 255, 28),
+            hover_bg: Color32::from_rgb(235, 239, 247),
+            active_fill: Color32::from_rgba_unmultiplied(41, 98, 255, 26),
             active_text: Color32::from_rgb(41, 98, 255),
             accent: Color32::from_rgb(41, 98, 255),
-            border: Color32::from_rgb(224, 227, 235),
-            border_strong: Color32::from_rgb(178, 181, 190),
-            grid: Color32::from_rgb(240, 243, 250),
+            border: Color32::from_rgb(228, 232, 240),
+            border_strong: Color32::from_rgb(196, 201, 212),
+            grid: Color32::from_rgb(242, 244, 249),
             text_primary: Color32::from_rgb(19, 23, 34),
             text_secondary: Color32::from_rgb(106, 109, 120),
             text_muted: Color32::from_rgb(149, 152, 161),
@@ -162,28 +162,28 @@ pub fn apply_egui_theme(ctx: &egui::Context, mode: ThemeMode) {
     visuals.panel_fill = p.panel_bg;
     visuals.window_fill = p.panel_bg;
     visuals.window_stroke = Stroke::new(1.0_f32, p.border_strong);
-    visuals.window_rounding = Rounding::same(8.0);
-    visuals.menu_rounding = Rounding::same(6.0);
+    visuals.window_rounding = Rounding::same(12.0);
+    visuals.menu_rounding = Rounding::same(10.0);
     visuals.popup_shadow = egui::epaint::Shadow {
-        offset: Vec2::new(0.0, 6.0),
-        blur: 18.0,
+        offset: Vec2::new(0.0, 8.0),
+        blur: 22.0,
         spread: 0.0,
         color: Color32::from_rgba_unmultiplied(
             0,
             0,
             0,
-            if mode == ThemeMode::Dark { 120 } else { 36 },
+            if mode == ThemeMode::Dark { 110 } else { 28 },
         ),
     };
     visuals.window_shadow = egui::epaint::Shadow {
-        offset: Vec2::new(0.0, 10.0),
-        blur: 28.0,
+        offset: Vec2::new(0.0, 12.0),
+        blur: 32.0,
         spread: 0.0,
         color: Color32::from_rgba_unmultiplied(
             0,
             0,
             0,
-            if mode == ThemeMode::Dark { 150 } else { 46 },
+            if mode == ThemeMode::Dark { 140 } else { 38 },
         ),
     };
     visuals.extreme_bg_color = p.input_bg;
@@ -195,38 +195,38 @@ pub fn apply_egui_theme(ctx: &egui::Context, mode: ThemeMode) {
     visuals.widgets.noninteractive.weak_bg_fill = p.surface_bg;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_secondary);
-    visuals.widgets.noninteractive.rounding = Rounding::same(4.0);
+    visuals.widgets.noninteractive.rounding = Rounding::same(6.0);
 
     visuals.widgets.inactive.bg_fill = p.input_bg;
     visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
-    visuals.widgets.inactive.rounding = Rounding::same(4.0);
+    visuals.widgets.inactive.rounding = Rounding::same(6.0);
 
     visuals.widgets.hovered.bg_fill = p.hover_bg;
     visuals.widgets.hovered.weak_bg_fill = p.hover_bg;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.border_strong);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
-    visuals.widgets.hovered.rounding = Rounding::same(4.0);
+    visuals.widgets.hovered.rounding = Rounding::same(6.0);
 
     visuals.widgets.active.bg_fill = p.active_fill;
     visuals.widgets.active.weak_bg_fill = p.active_fill;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
-    visuals.widgets.active.rounding = Rounding::same(4.0);
+    visuals.widgets.active.rounding = Rounding::same(6.0);
 
     visuals.widgets.open.bg_fill = p.hover_bg;
     visuals.widgets.open.weak_bg_fill = p.hover_bg;
     visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.accent);
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
-    visuals.widgets.open.rounding = Rounding::same(4.0);
+    visuals.widgets.open.rounding = Rounding::same(6.0);
 
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(6.0, 6.0);
-    style.spacing.button_padding = Vec2::new(8.0, 4.0);
+    style.spacing.button_padding = Vec2::new(9.0, 5.0);
     style.spacing.interact_size = Vec2::new(36.0, 26.0);
     style.spacing.window_margin = egui::Margin::same(16.0);
-    style.spacing.menu_margin = egui::Margin::same(6.0);
+    style.spacing.menu_margin = egui::Margin::same(8.0);
     style.visuals = visuals;
     ctx.set_style(style);
 }
@@ -238,7 +238,7 @@ pub fn pill_button(ui: &mut Ui, label: &str, selected: bool, p: &ThemePalette) -
         Color32::PLACEHOLDER,
     );
     let text_size = galley.size();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(text_size.x + 12.0, 26.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(text_size.x + 14.0, 26.0), Sense::click());
 
     if ui.is_rect_visible(rect) {
         let bg = if selected {
@@ -249,7 +249,7 @@ pub fn pill_button(ui: &mut Ui, label: &str, selected: bool, p: &ThemePalette) -
             Color32::TRANSPARENT
         };
         if bg != Color32::TRANSPARENT {
-            ui.painter().rect_filled(rect, Rounding::same(4.0), bg);
+            ui.painter().rect_filled(rect, Rounding::same(6.0), bg);
         }
         let fg = if selected {
             p.active_text
@@ -284,7 +284,7 @@ pub fn accent_button(
         )
         .fill(p.accent)
         .stroke(Stroke::NONE)
-        .rounding(Rounding::same(4.0)),
+        .rounding(Rounding::same(7.0)),
     );
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -302,9 +302,9 @@ pub fn ghost_button(
     let resp = ui.add_sized(
         Vec2::new(width, height),
         egui::Button::new(egui::RichText::new(label).size(12.0).color(p.text_primary))
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::new(1.0_f32, p.border_strong))
-            .rounding(Rounding::same(4.0)),
+            .fill(p.surface_bg)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .rounding(Rounding::same(7.0)),
     );
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -329,7 +329,7 @@ pub fn top_icon_button(
             Color32::TRANSPARENT
         };
         if bg != Color32::TRANSPARENT {
-            ui.painter().rect_filled(rect, Rounding::same(4.0), bg);
+            ui.painter().rect_filled(rect, Rounding::same(7.0), bg);
         }
         let fg = if selected {
             p.active_text
@@ -354,7 +354,7 @@ pub fn underline_tab(ui: &mut Ui, label: &str, selected: bool, p: &ThemePalette)
         Color32::PLACEHOLDER,
     );
     let text_size = galley.size();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(text_size.x + 14.0, 28.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(text_size.x + 16.0, 30.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let fg = if selected || resp.hovered() {
             p.text_primary
@@ -364,20 +364,18 @@ pub fn underline_tab(ui: &mut Ui, label: &str, selected: bool, p: &ThemePalette)
         ui.painter().galley(
             Pos2::new(
                 rect.center().x - text_size.x * 0.5,
-                rect.center().y - text_size.y * 0.5 - 1.0,
+                rect.center().y - text_size.y * 0.5 - 1.5,
             ),
             galley,
             fg,
         );
         if selected {
-            let y = rect.bottom() - 1.5;
-            ui.painter().line_segment(
-                [
-                    Pos2::new(rect.left() + 2.0, y),
-                    Pos2::new(rect.right() - 2.0, y),
-                ],
-                Stroke::new(2.0_f32, p.accent),
+            let pill = Rect::from_min_max(
+                Pos2::new(rect.left() + 6.0, rect.bottom() - 3.0),
+                Pos2::new(rect.right() - 6.0, rect.bottom() - 0.5),
             );
+            ui.painter()
+                .rect_filled(pill, Rounding::same(1.5), p.accent);
         }
     }
     if resp.hovered() {
@@ -400,11 +398,11 @@ pub fn tv_input_field(
     let frame = egui::Frame::none()
         .fill(p.input_bg)
         .stroke(Stroke::new(
-            1.0_f32,
-            if focused { p.accent } else { p.border_strong },
+            if focused { 1.2_f32 } else { 1.0_f32 },
+            if focused { p.accent } else { p.border },
         ))
-        .rounding(Rounding::same(4.0))
-        .inner_margin(egui::Margin::symmetric(8.0, 5.0));
+        .rounding(Rounding::same(7.0))
+        .inner_margin(egui::Margin::symmetric(10.0, 6.0));
     frame
         .show(ui, |ui| {
             let font = if monospace {
@@ -484,11 +482,11 @@ pub fn tv_inline_number_field(
     let frame = egui::Frame::none()
         .fill(p.input_bg)
         .stroke(Stroke::new(
-            1.0_f32,
-            if focused { p.accent } else { p.border_strong },
+            if focused { 1.2_f32 } else { 1.0_f32 },
+            if focused { p.accent } else { p.border },
         ))
-        .rounding(Rounding::same(4.0))
-        .inner_margin(egui::Margin::symmetric(8.0, 5.0));
+        .rounding(Rounding::same(7.0))
+        .inner_margin(egui::Margin::symmetric(10.0, 6.0));
     let inner = frame
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -567,7 +565,7 @@ pub fn rail_icon_button(
             Color32::TRANSPARENT
         };
         if bg != Color32::TRANSPARENT {
-            ui.painter().rect_filled(rect, Rounding::same(4.0), bg);
+            ui.painter().rect_filled(rect, Rounding::same(7.0), bg);
         }
         let fg = if !enabled {
             p.text_muted

@@ -667,7 +667,7 @@ pub fn draw_ohlc_hud(
         Pos2::new(plot_rect.left() + 8.0, plot_rect.top() + 6.0),
         Vec2::new(row_w + 14.0, row_h + 6.0),
     );
-    painter.rect_filled(bg_rect, Rounding::same(4.0), palette.hud_bg);
+    painter.rect_filled(bg_rect, Rounding::same(7.0), palette.hud_bg);
 
     let mut x = bg_rect.left() + 7.0;
     let cy = bg_rect.center().y;
@@ -708,7 +708,7 @@ fn draw_labeled_action_tag(
         ),
         Vec2::new(galley.size().x + pad_x * 2.0, 20.0),
     );
-    painter.rect_filled(tag_rect, Rounding::same(3.0), tag_bg);
+    painter.rect_filled(tag_rect, Rounding::same(5.0), tag_bg);
     painter.galley(
         Pos2::new(
             tag_rect.left() + pad_x,
@@ -717,7 +717,7 @@ fn draw_labeled_action_tag(
         galley,
         Color32::WHITE,
     );
-    painter.rect_filled(btn_rect, Rounding::same(3.0), Color32::from_rgb(51, 65, 85));
+    painter.rect_filled(btn_rect, Rounding::same(5.0), Color32::from_rgb(51, 65, 85));
     painter.text(
         btn_rect.center(),
         Align2::CENTER_CENTER,

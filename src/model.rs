@@ -144,6 +144,8 @@ pub struct AppConfig {
     pub candle_style: CandleStyle,
     pub confirm_orders: bool,
     pub max_order_notional_usdt: f64,
+    pub show_chart_positions: bool,
+    pub show_chart_orders: bool,
     pub fvg: FvgConfig,
     pub ema: EmaConfig,
     pub pa: PriceActionConfig,
@@ -168,6 +170,8 @@ impl Default for AppConfig {
             candle_style: CandleStyle::Solid,
             confirm_orders: true,
             max_order_notional_usdt: 10_000.0,
+            show_chart_positions: true,
+            show_chart_orders: true,
             fvg: FvgConfig::default(),
             ema: EmaConfig::default(),
             pa: PriceActionConfig::default(),
@@ -408,6 +412,8 @@ mod tests {
         assert!(!cfg.pa.enabled);
         assert!(cfg.pa.ema_filter);
         assert!(cfg.pa.show_gap_bar);
+        assert!(cfg.show_chart_positions);
+        assert!(cfg.show_chart_orders);
 
         let updated = AppConfig {
             theme: ThemeMode::Light,

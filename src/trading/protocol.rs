@@ -39,6 +39,20 @@ pub struct PositionInfo {
     pub leverage: u32,
 }
 
+impl PositionInfo {
+    pub fn is_long(&self) -> bool {
+        self.position_amt > 0.0
+    }
+
+    pub fn entry_side(&self) -> OrderSide {
+        if self.is_long() {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct OpenOrder {
@@ -79,6 +93,50 @@ impl OpenOrder {
             _ => "挂单",
         }
     }
+
+    pub fn is_take_profit(&self) -> bool {
+        matches!(
+            self.order_type.as_str(),
+            "TAKE_PROFIT_MARKET" | "TAKE_PROFIT"
+        )
+    }
+
+    pub fn is_stop_loss(&self) -> bool {
+        matches!(self.order_type.as_str(), "STOP_MARKET" | "STOP")
+    }
+}
+
+pub fn find_position_tp_sl<'a>(
+    pos: &PositionInfo,
+    open_orders: &'a [OpenOrder],
+) -> (Option<&'a OpenOrder>, Option<&'a OpenOrder>) {
+    let close_side = pos.entry_side().opposite().as_str();
+    let mut tp: Option<&'a OpenOrder> = None;
+    let mut sl: Option<&'a OpenOrder> = None;
+
+    for ord in open_orders {
+        if !ord.symbol.eq_ignore_ascii_case(&pos.symbol) || ord.side != close_side {
+            continue;
+        }
+        let side_match = if pos.position_side != "BOTH" {
+            ord.position_side == pos.position_side
+        } else {
+            ord.position_side == "BOTH"
+        };
+        if !side_match {
+            continue;
+        }
+        if ord.is_take_profit()
+            && (tp.is_none() || (ord.close_position && !tp.is_some_and(|cur| cur.close_position)))
+        {
+            tp = Some(ord);
+        } else if ord.is_stop_loss()
+            && (sl.is_none() || (ord.close_position && !sl.is_some_and(|cur| cur.close_position)))
+        {
+            sl = Some(ord);
+        }
+    }
+    (tp, sl)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -371,6 +429,45 @@ pub fn build_bracket_params(
         params.push(("reduceOnly".into(), "true".into()));
     }
     Ok(params)
+}
+
+pub fn build_position_tp_sl_params(
+    pos: &PositionInfo,
+    trigger_price: f64,
+    is_tp: bool,
+    filter: Option<&SymbolFilter>,
+    hedge_mode: bool,
+) -> Result<(Vec<(String, String)>, String), String> {
+    let aligned_p = align_opt(f64_to_decimal(trigger_price)?, filter.map(|f| f.tick_size));
+    if aligned_p <= Decimal::ZERO {
+        return Err("止盈/止损触发价必须大于 0".to_string());
+    }
+    let price_str = format_decimal_clean(aligned_p);
+    let mut params = vec![
+        ("symbol".into(), pos.symbol.to_uppercase()),
+        ("side".into(), pos.entry_side().opposite().as_str().into()),
+        (
+            "type".into(),
+            if is_tp {
+                "TAKE_PROFIT_MARKET"
+            } else {
+                "STOP_MARKET"
+            }
+            .into(),
+        ),
+        ("stopPrice".into(), price_str.clone()),
+        ("closePosition".into(), "true".into()),
+        ("workingType".into(), "CONTRACT_PRICE".into()),
+    ];
+    if hedge_mode {
+        let ps = if pos.position_side != "BOTH" {
+            pos.position_side.clone()
+        } else {
+            pos.entry_side().hedge_position_side().to_string()
+        };
+        params.push(("positionSide".into(), ps));
+    }
+    Ok((params, price_str))
 }
 
 #[derive(Deserialize)]
@@ -795,5 +892,98 @@ mod tests {
             parse_user_ws_message(r#"{"e":"ACCOUNT_CONFIG_UPDATE","E":1700000000000}"#),
             Some(UserWsDelta::AccountConfigUpdate)
         ));
+    }
+
+    #[test]
+    fn test_position_tp_sl_matching_and_params() {
+        let pos = PositionInfo {
+            symbol: "BTCUSDT".to_string(),
+            position_side: "LONG".to_string(),
+            position_amt: 0.1,
+            entry_price: 95_000.0,
+            mark_price: 96_000.0,
+            unrealized_pnl: 100.0,
+            liquidation_price: 82_000.0,
+            leverage: 10,
+        };
+        let orders = vec![
+            OpenOrder {
+                order_id: 1,
+                symbol: "BTCUSDT".to_string(),
+                side: "SELL".to_string(),
+                position_side: "LONG".to_string(),
+                order_type: "TAKE_PROFIT_MARKET".to_string(),
+                price: 0.0,
+                stop_price: 100_000.0,
+                orig_qty: 0.1,
+                executed_qty: 0.0,
+                reduce_only: true,
+                close_position: false,
+                working_type: "CONTRACT_PRICE".to_string(),
+                status: "NEW".to_string(),
+            },
+            OpenOrder {
+                order_id: 2,
+                symbol: "BTCUSDT".to_string(),
+                side: "SELL".to_string(),
+                position_side: "LONG".to_string(),
+                order_type: "TAKE_PROFIT_MARKET".to_string(),
+                price: 0.0,
+                stop_price: 101_000.0,
+                orig_qty: 0.0,
+                executed_qty: 0.0,
+                reduce_only: false,
+                close_position: true,
+                working_type: "CONTRACT_PRICE".to_string(),
+                status: "NEW".to_string(),
+            },
+            OpenOrder {
+                order_id: 3,
+                symbol: "BTCUSDT".to_string(),
+                side: "SELL".to_string(),
+                position_side: "LONG".to_string(),
+                order_type: "STOP_MARKET".to_string(),
+                price: 0.0,
+                stop_price: 92_000.0,
+                orig_qty: 0.0,
+                executed_qty: 0.0,
+                reduce_only: false,
+                close_position: true,
+                working_type: "CONTRACT_PRICE".to_string(),
+                status: "NEW".to_string(),
+            },
+        ];
+
+        let (tp, sl) = find_position_tp_sl(&pos, &orders);
+        assert_eq!(tp.map(|o| o.order_id), Some(2));
+        assert_eq!(sl.map(|o| o.order_id), Some(3));
+
+        let filter = SymbolFilter {
+            symbol: "BTCUSDT".to_string(),
+            tick_size: Decimal::from_str("0.1").unwrap(),
+            step_size: Decimal::from_str("0.001").unwrap(),
+            min_qty: Decimal::from_str("0.001").unwrap(),
+            market_step_size: Decimal::from_str("0.001").unwrap(),
+            market_min_qty: Decimal::from_str("0.001").unwrap(),
+            min_notional: Decimal::from_str("5").unwrap(),
+        };
+        let (hedge_params, p_str) =
+            build_position_tp_sl_params(&pos, 99_888.89, true, Some(&filter), true).unwrap();
+        assert_eq!(p_str, "99888.8");
+        assert!(hedge_params
+            .iter()
+            .any(|(k, v)| k == "closePosition" && v == "true"));
+        assert!(hedge_params
+            .iter()
+            .any(|(k, v)| k == "positionSide" && v == "LONG"));
+        assert!(hedge_params.iter().any(|(k, v)| k == "side" && v == "SELL"));
+        assert!(!hedge_params.iter().any(|(k, _)| k == "reduceOnly"));
+
+        let (oneway_params, _) =
+            build_position_tp_sl_params(&pos, 91_500.0, false, Some(&filter), false).unwrap();
+        assert!(oneway_params
+            .iter()
+            .any(|(k, v)| k == "type" && v == "STOP_MARKET"));
+        assert!(!oneway_params.iter().any(|(k, _)| k == "positionSide"));
     }
 }

@@ -800,9 +800,7 @@ impl TradingService {
                     let mut note = format!("已提交 {} {} {}", req.symbol, req.side.cn(), qty_str);
 
                     if has_brackets && !filled_now {
-                        note.push_str(
-                            "（限价挂单尚未成交，为防无仓拒单/孤儿单，未自动预挂止盈止损）",
-                        );
+                        note.push_str("（限价单未立即成交，成交后可在持仓中一键设置止盈止损）");
                     } else {
                         for (price_opt, is_tp, label) in [
                             (req.stop_loss, false, "止损"),
@@ -1014,6 +1012,122 @@ impl TradingService {
                 ),
             }
             refresh_snapshot(&client, &auth, &tx, sid, &ctx).await;
+        });
+    }
+
+    pub fn set_position_tp_sl(
+        &self,
+        pos: PositionInfo,
+        new_tp: Option<f64>,
+        new_sl: Option<f64>,
+        existing_tp: Option<OpenOrder>,
+        existing_sl: Option<OpenOrder>,
+        ctx: egui::Context,
+    ) {
+        let (tx, auth, sid) = (self.tx.clone(), self.auth.clone(), self.session_id);
+        self.rt.spawn(async move {
+            let st = read_auth(&auth);
+            if st.api_key.is_empty() {
+                return send_action(&tx, sid, &ctx, false, NOT_CONNECTED_MSG.to_string());
+            }
+            let client = match st.http_client() {
+                Ok(c) => c,
+                Err(e) => {
+                    return send_action(&tx, sid, &ctx, false, format!("设置止盈止损失败: {e}"))
+                }
+            };
+            let filter = st.filters.get(&pos.symbol.to_uppercase());
+            let tick = filter.map(|f| f.tick_size);
+
+            let mut notes = Vec::new();
+            let mut all_ok = true;
+
+            for (new_price_opt, existing_opt, is_tp, label) in [
+                (new_tp, existing_tp, true, "止盈"),
+                (new_sl, existing_sl, false, "止损"),
+            ] {
+                let aligned_new = match new_price_opt {
+                    Some(p) => match f64_to_decimal(p) {
+                        Ok(d) => {
+                            let a = align_opt(d, tick);
+                            if a <= Decimal::ZERO {
+                                all_ok = false;
+                                notes.push(format!("{label}价格无效"));
+                                continue;
+                            }
+                            Some((p, format_decimal_clean(a)))
+                        }
+                        Err(e) => {
+                            all_ok = false;
+                            notes.push(format!("{label}价格无效: {e}"));
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
+
+                // Skip unchanged TP/SL order
+                if let (Some((_, ref new_str)), Some(ref old)) = (&aligned_new, &existing_opt) {
+                    let old_aligned = f64_to_decimal(old.display_price())
+                        .ok()
+                        .map(|d| format_decimal_clean(align_opt(d, tick)));
+                    if old_aligned.as_deref() == Some(new_str.as_str()) {
+                        continue;
+                    }
+                }
+
+                // Cancel previous order if present
+                if let Some(old) = existing_opt {
+                    let cancel_params = [
+                        ("symbol".to_string(), old.symbol.clone()),
+                        ("orderId".to_string(), old.order_id.to_string()),
+                    ];
+                    if let Err(e) = st
+                        .signed_request(&client, Method::DELETE, "/fapi/v1/order", &cancel_params)
+                        .await
+                    {
+                        all_ok = false;
+                        notes.push(format!("撤销旧{label}单失败: {e}"));
+                        continue;
+                    }
+                    if aligned_new.is_none() {
+                        notes.push(format!("已取消{label}"));
+                        continue;
+                    }
+                }
+
+                if let Some((raw_p, _)) = aligned_new {
+                    match build_position_tp_sl_params(&pos, raw_p, is_tp, filter, st.hedge_mode) {
+                        Ok((params, price_str)) => match st
+                            .signed_request(&client, Method::POST, "/fapi/v1/order", &params)
+                            .await
+                        {
+                            Ok(_) => notes.push(format!("{label} {price_str}")),
+                            Err(e) => {
+                                all_ok = false;
+                                notes.push(format!("设置{label}失败: {e}"));
+                            }
+                        },
+                        Err(e) => {
+                            all_ok = false;
+                            notes.push(format!("{label}参数错误: {e}"));
+                        }
+                    }
+                }
+            }
+
+            if notes.is_empty() {
+                send_action(&tx, sid, &ctx, true, "止盈止损未发生变化".to_string());
+            } else {
+                send_action(
+                    &tx,
+                    sid,
+                    &ctx,
+                    all_ok,
+                    format!("{} {}", pos.symbol, notes.join(" · ")),
+                );
+                refresh_snapshot(&client, &auth, &tx, sid, &ctx).await;
+            }
         });
     }
 

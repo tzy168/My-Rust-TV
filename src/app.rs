@@ -18,8 +18,9 @@ use crate::theme::{
 };
 use crate::trade_panel::{
     render_api_settings_content, render_confirm_modal, render_order_ticket,
-    render_positions_orders_drawer, ApiModalAction, ApiModalState, DrawerAction, OrderTicketState,
-    PendingTradeConfirm, TicketAction,
+    render_portrait_trade_sheet, render_positions_orders_drawer, render_tp_sl_modal,
+    ApiModalAction, ApiModalState, DrawerAction, OrderTicketState, PendingTradeConfirm,
+    PortraitSheetEvent, PositionTpSlModalState, TicketAction,
 };
 use crate::trading::{
     delete_credentials, load_credentials, save_credentials, AccountBalance, OpenOrder,
@@ -34,6 +35,11 @@ use std::time::{Duration, Instant};
 
 const TOAST_TTL: Duration = Duration::from_secs(4);
 const DRAWINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
+
+fn is_portrait_viewport(ctx: &egui::Context) -> bool {
+    let s = ctx.screen_rect();
+    s.height() > s.width() && s.width() < 680.0
+}
 
 fn symbol_desc(sym: &str) -> &'static str {
     match sym {
@@ -63,6 +69,72 @@ enum SettingsTab {
     About,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndicatorSection {
+    Fvg,
+    Ema,
+    Pa,
+}
+
+fn indicator_section_header(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    enabled: &mut bool,
+    title: &str,
+    expanded: bool,
+    palette: &ThemePalette,
+) -> (bool, bool) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let toggled = ui.checkbox(enabled, "").changed();
+        let avail_w = ui.available_width().max(120.0);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, 26.0), Sense::click());
+        if ui.is_rect_visible(rect) {
+            if expanded {
+                ui.painter()
+                    .rect_filled(rect, Rounding::same(6.0), palette.active_fill);
+            } else if resp.hovered() {
+                ui.painter()
+                    .rect_filled(rect, Rounding::same(6.0), palette.hover_bg);
+            }
+            let fg = if expanded {
+                palette.active_text
+            } else if *enabled || resp.hovered() {
+                palette.text_primary
+            } else {
+                palette.text_secondary
+            };
+            ui.painter().text(
+                Pos2::new(rect.left() + 6.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                title,
+                egui::FontId::proportional(12.0),
+                fg,
+            );
+            let chev_r = Rect::from_center_size(
+                Pos2::new(rect.right() - 10.0, rect.center().y),
+                Vec2::splat(11.0),
+            );
+            if expanded {
+                draw_chevron_down(ui.painter(), chev_r, fg);
+            } else {
+                let s = Stroke::new(1.3_f32, fg);
+                let cx = chev_r.center().x + 0.5;
+                let cy = chev_r.center().y;
+                ui.painter()
+                    .line_segment([Pos2::new(cx - 2.0, cy - 3.5), Pos2::new(cx + 1.8, cy)], s);
+                ui.painter()
+                    .line_segment([Pos2::new(cx + 1.8, cy), Pos2::new(cx - 2.0, cy + 3.5)], s);
+            }
+        }
+        if resp.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        (toggled, resp.clicked())
+    })
+    .inner
+}
+
 pub struct MyRustTvApp {
     config: AppConfig,
     config_path: PathBuf,
@@ -73,6 +145,8 @@ pub struct MyRustTvApp {
     proxy_input: String,
     show_settings_modal: bool,
     settings_tab: SettingsTab,
+    expanded_indicator: Option<IndicatorSection>,
+    show_portrait_tool_rail: bool,
     applied_theme: Option<ThemeMode>,
     candles: Vec<Candle>,
     viewport: Viewport,
@@ -90,6 +164,7 @@ pub struct MyRustTvApp {
     show_trade_panels: bool,
     ticket: OrderTicketState,
     api_modal: ApiModalState,
+    tp_sl_modal: Option<PositionTpSlModalState>,
     pending_confirm: Option<PendingTradeConfirm>,
     toast: Option<(bool, String, Instant)>,
     drawings_save_deadline: Option<Instant>,
@@ -142,6 +217,8 @@ impl MyRustTvApp {
             proxy_input,
             show_settings_modal: false,
             settings_tab: SettingsTab::Chart,
+            expanded_indicator: None,
+            show_portrait_tool_rail: false,
             applied_theme: None,
             candles: Vec::new(),
             viewport,
@@ -159,6 +236,7 @@ impl MyRustTvApp {
             show_trade_panels: false,
             ticket: OrderTicketState::default(),
             api_modal: ApiModalState::default(),
+            tp_sl_modal: None,
             pending_confirm: None,
             toast: None,
             drawings_save_deadline: None,
@@ -411,6 +489,22 @@ impl MyRustTvApp {
             PendingTradeConfirm::Close(pos) => {
                 self.trading.close_position(pos, ctx.clone());
             }
+            PendingTradeConfirm::SetPositionTpSl {
+                pos,
+                new_tp,
+                new_sl,
+                existing_tp,
+                existing_sl,
+            } => {
+                self.trading.set_position_tp_sl(
+                    pos,
+                    new_tp,
+                    new_sl,
+                    existing_tp.map(|o| *o),
+                    existing_sl.map(|o| *o),
+                    ctx.clone(),
+                );
+            }
         }
     }
 
@@ -508,900 +602,992 @@ impl MyRustTvApp {
         }
     }
 
+    fn render_symbol_trigger_btn(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        compact_bar: bool,
+        palette: &ThemePalette,
+    ) {
+        let sym_label = self.config.symbol.as_str();
+        let sym_g = ui.painter().layout_no_wrap(
+            sym_label.to_string(),
+            egui::FontId::proportional(13.0),
+            palette.text_primary,
+        );
+        let tag_g = (!compact_bar).then(|| {
+            ui.painter().layout_no_wrap(
+                "永续".to_string(),
+                egui::FontId::proportional(10.5),
+                palette.text_muted,
+            )
+        });
+        let tag_extra = tag_g.as_ref().map_or(0.0, |g| 6.0 + g.size().x);
+        let btn_w = 16.0 + 6.0 + sym_g.size().x + tag_extra + 14.0;
+        let (srect, sresp) = ui.allocate_exact_size(Vec2::new(btn_w, 28.0), Sense::click());
+        if ui.is_rect_visible(srect) {
+            if sresp.hovered() || self.show_symbol_modal {
+                ui.painter()
+                    .rect_filled(srect, Rounding::same(7.0), palette.hover_bg);
+            }
+            let icon_r = Rect::from_center_size(
+                Pos2::new(srect.left() + 13.0, srect.center().y),
+                Vec2::splat(13.5),
+            );
+            draw_search_icon(ui.painter(), icon_r, palette.text_secondary);
+            let tx = srect.left() + 26.0;
+            let tw = sym_g.size().x;
+            ui.painter().galley(
+                Pos2::new(tx, srect.center().y - sym_g.size().y * 0.5),
+                sym_g,
+                palette.text_primary,
+            );
+            if let Some(tag_g) = tag_g {
+                ui.painter().galley(
+                    Pos2::new(tx + tw + 6.0, srect.center().y - tag_g.size().y * 0.5),
+                    tag_g,
+                    palette.text_muted,
+                );
+            }
+        }
+        if sresp.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if sresp
+            .on_hover_text(if cfg!(target_os = "macos") {
+                "搜索并切换合约 (Cmd+K)"
+            } else {
+                "搜索并切换合约 (Ctrl+K)"
+            })
+            .clicked()
+        {
+            self.symbol_input.clear();
+            self.show_symbol_modal = true;
+            self.focus_symbol_input = true;
+        }
+    }
+
+    fn render_timeframe_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &ThemePalette,
+    ) {
+        const MAIN_TFS: [Timeframe; 3] = [Timeframe::M5, Timeframe::M15, Timeframe::H1];
+        let extra_active = !MAIN_TFS.contains(&self.config.timeframe);
+        for tf in MAIN_TFS {
+            let selected = self.config.timeframe == tf;
+            if pill_button(ui, tf.as_str(), selected, palette).clicked() && !selected {
+                self.config.timeframe = tf;
+                self.switch_feed(ctx, false);
+            }
+        }
+        let (mrect, mresp) = ui.allocate_exact_size(
+            Vec2::new(if extra_active { 44.0 } else { 24.0 }, 26.0),
+            Sense::click(),
+        );
+        if ui.is_rect_visible(mrect) {
+            if extra_active {
+                ui.painter()
+                    .rect_filled(mrect, Rounding::same(6.0), palette.active_fill);
+            } else if mresp.hovered() {
+                ui.painter()
+                    .rect_filled(mrect, Rounding::same(6.0), palette.hover_bg);
+            }
+            if extra_active {
+                ui.painter().text(
+                    mrect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{} ▾", self.config.timeframe.as_str()),
+                    egui::FontId::proportional(11.5),
+                    palette.active_text,
+                );
+            } else {
+                draw_chevron_down(
+                    ui.painter(),
+                    Rect::from_center_size(mrect.center(), Vec2::splat(12.0)),
+                    if mresp.hovered() {
+                        palette.text_primary
+                    } else {
+                        palette.text_secondary
+                    },
+                );
+            }
+        }
+        if mresp.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let menu_id = ui.make_persistent_id("more_tf_menu");
+        let mresp = mresp.on_hover_text("更多周期");
+        if mresp.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(menu_id));
+        }
+        egui::popup_below_widget(
+            ui,
+            menu_id,
+            &mresp,
+            egui::PopupCloseBehavior::CloseOnClick,
+            |ui| {
+                ui.set_min_width(76.0);
+                for tf in Timeframe::ALL {
+                    if MAIN_TFS.contains(&tf) {
+                        continue;
+                    }
+                    let selected = self.config.timeframe == tf;
+                    if ui.selectable_label(selected, tf.as_str()).clicked() && !selected {
+                        self.config.timeframe = tf;
+                        self.switch_feed(ctx, false);
+                    }
+                }
+            },
+        );
+    }
+
+    fn render_candle_and_indicators(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &ThemePalette,
+    ) {
+        // Candle style icon toggle
+        let is_hollow = self.config.candle_style == CandleStyle::Hollow;
+        if top_icon_button(
+            ui,
+            is_hollow,
+            if is_hollow {
+                "当前：空心 K 线（点击切换实心）"
+            } else {
+                "当前：实心 K 线（点击切换空心）"
+            },
+            palette,
+            |painter, r, fg| draw_candles_icon(painter, r, fg, is_hollow),
+        )
+        .clicked()
+        {
+            self.config.candle_style = self.config.candle_style.toggle();
+            self.save_config();
+        }
+
+        toolbar_divider(ui, palette);
+
+        // Unified Indicators (FVG / EMA / PA) + Chart Overlays dropdown menu
+        let active_indicators = usize::from(self.config.fvg.enabled)
+            + usize::from(self.config.ema.enabled)
+            + usize::from(self.config.pa.enabled);
+        let ind_menu_id = ui.make_persistent_id("indicators_menu");
+        let ind_open = ui.memory(|m| m.is_popup_open(ind_menu_id));
+        let ind_label = match active_indicators {
+            0 => "指标",
+            1 => "指标 · 1",
+            2 => "指标 · 2",
+            _ => "指标 · 3",
+        };
+        let ind_galley = ui.painter().layout_no_wrap(
+            ind_label.to_string(),
+            egui::FontId::proportional(12.0),
+            Color32::PLACEHOLDER,
+        );
+        let ind_text_size = ind_galley.size();
+        let (irect, iresp) =
+            ui.allocate_exact_size(Vec2::new(ind_text_size.x + 28.0, 26.0), Sense::click());
+        if ui.is_rect_visible(irect) {
+            if active_indicators > 0 {
+                ui.painter()
+                    .rect_filled(irect, Rounding::same(6.0), palette.active_fill);
+            } else if iresp.hovered() || ind_open {
+                ui.painter()
+                    .rect_filled(irect, Rounding::same(6.0), palette.hover_bg);
+            }
+            let fg = if active_indicators > 0 {
+                palette.active_text
+            } else if iresp.hovered() || ind_open {
+                palette.text_primary
+            } else {
+                palette.text_secondary
+            };
+            ui.painter().galley(
+                Pos2::new(irect.left() + 8.0, irect.center().y - ind_text_size.y * 0.5),
+                ind_galley,
+                fg,
+            );
+            draw_chevron_down(
+                ui.painter(),
+                Rect::from_center_size(
+                    Pos2::new(irect.right() - 10.0, irect.center().y),
+                    Vec2::splat(12.0),
+                ),
+                fg,
+            );
+        }
+        if iresp.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let iresp = iresp.on_hover_ui(|ui| {
+            let mut active = Vec::with_capacity(3);
+            if self.config.fvg.enabled {
+                active.push("FVG");
+            }
+            if self.config.ema.enabled {
+                active.push("EMA");
+            }
+            if self.config.pa.enabled {
+                active.push("PA");
+            }
+            if active.is_empty() {
+                ui.label("图表指标与显示（FVG / EMA / PA / 持仓挂单）");
+            } else {
+                ui.label(format!("图表指标（已启用：{}）", active.join(" · ")));
+            }
+        });
+        if iresp.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(ind_menu_id));
+        }
+        egui::popup_below_widget(
+            ui,
+            ind_menu_id,
+            &iresp,
+            egui::PopupCloseBehavior::CloseOnClickOutside,
+            |ui| {
+                let popup_w = (ctx.screen_rect().width() - 24.0).clamp(208.0, 246.0);
+                let max_popup_h = (ctx.screen_rect().height() - 80.0).max(180.0);
+                ui.set_width(popup_w);
+                let mut changed = false;
+                let detail_frame = Frame::none()
+                    .fill(palette.surface_bg)
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(Margin::symmetric(8.0, 6.0));
+                egui::ScrollArea::vertical()
+                    .max_height(max_popup_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        // FVG / IFVG
+                        let fvg_expanded = self.expanded_indicator == Some(IndicatorSection::Fvg);
+                        let (toggled, clicked) = indicator_section_header(
+                            ui,
+                            ctx,
+                            &mut self.config.fvg.enabled,
+                            "FVG / IFVG 缺口",
+                            fvg_expanded,
+                            palette,
+                        );
+                        changed |= toggled;
+                        if clicked {
+                            self.expanded_indicator = if fvg_expanded {
+                                None
+                            } else {
+                                Some(IndicatorSection::Fvg)
+                            };
+                        }
+                        if self.expanded_indicator == Some(IndicatorSection::Fvg) {
+                            detail_frame.show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                changed |= ui
+                                    .checkbox(&mut self.config.fvg.show_ifvg, "显示 IFVG (反转缺口)")
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(
+                                        &mut self.config.fvg.show_filled,
+                                        "保留已回补缺口 (淡化)",
+                                    )
+                                    .changed();
+                                ui.separator();
+                                ui.label(
+                                    RichText::new("完全回补判定")
+                                        .size(11.0)
+                                        .color(palette.text_secondary),
+                                );
+                                ui.horizontal(|ui| {
+                                    for (mode, label) in [
+                                        (FvgMitigationMode::Wick, "影线回补"),
+                                        (FvgMitigationMode::Close, "收盘回补"),
+                                    ] {
+                                        if ui
+                                            .selectable_label(
+                                                self.config.fvg.mitigation_mode == mode,
+                                                label,
+                                            )
+                                            .clicked()
+                                            && self.config.fvg.mitigation_mode != mode
+                                        {
+                                            self.config.fvg.mitigation_mode = mode;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new("最小缺口过滤 (ATR)")
+                                        .size(11.0)
+                                        .color(palette.text_secondary),
+                                );
+                                ui.horizontal(|ui| {
+                                    for (mode, label) in [
+                                        (FvgThresholdMode::Off, "关闭"),
+                                        (FvgThresholdMode::Low, "低"),
+                                        (FvgThresholdMode::Medium, "中"),
+                                        (FvgThresholdMode::High, "高"),
+                                    ] {
+                                        if ui
+                                            .selectable_label(
+                                                self.config.fvg.threshold == mode,
+                                                label,
+                                            )
+                                            .clicked()
+                                            && self.config.fvg.threshold != mode
+                                        {
+                                            self.config.fvg.threshold = mode;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new("最大显示数量")
+                                        .size(11.0)
+                                        .color(palette.text_secondary),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("FVG")
+                                            .size(11.0)
+                                            .color(palette.text_secondary),
+                                    );
+                                    changed |= ui
+                                        .add_sized(
+                                            Vec2::new(42.0, 22.0),
+                                            egui::DragValue::new(&mut self.config.fvg.max_fvg)
+                                                .range(1..=30)
+                                                .speed(0.2),
+                                        )
+                                        .changed();
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new("IFVG")
+                                            .size(11.0)
+                                            .color(palette.text_secondary),
+                                    );
+                                    changed |= ui
+                                        .add_sized(
+                                            Vec2::new(42.0, 22.0),
+                                            egui::DragValue::new(&mut self.config.fvg.max_ifvg)
+                                                .range(1..=30)
+                                                .speed(0.2),
+                                        )
+                                        .changed();
+                                });
+                            });
+                        }
+
+                        // EMA
+                        let ema_expanded = self.expanded_indicator == Some(IndicatorSection::Ema);
+                        let (toggled, clicked) = indicator_section_header(
+                            ui,
+                            ctx,
+                            &mut self.config.ema.enabled,
+                            "EMA 均线",
+                            ema_expanded,
+                            palette,
+                        );
+                        changed |= toggled;
+                        if clicked {
+                            self.expanded_indicator = if ema_expanded {
+                                None
+                            } else {
+                                Some(IndicatorSection::Ema)
+                            };
+                        }
+                        if self.expanded_indicator == Some(IndicatorSection::Ema) {
+                            detail_frame.show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let can_remove = self.config.ema.lines.len() > 1;
+                                let mut remove_idx = None;
+                                for (idx, line) in self.config.ema.lines.iter_mut().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        changed |= ui.checkbox(&mut line.enabled, "").changed();
+                                        let (crect, cresp) = ui.allocate_exact_size(
+                                            Vec2::splat(14.0),
+                                            Sense::click(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            crect,
+                                            Rounding::same(3.0),
+                                            line.color32(),
+                                        );
+                                        if cresp.hovered() {
+                                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if cresp.on_hover_text("点击切换颜色").clicked() {
+                                            line.cycle_color();
+                                            changed = true;
+                                        }
+                                        ui.label(
+                                            RichText::new("EMA")
+                                                .size(11.5)
+                                                .color(palette.text_secondary),
+                                        );
+                                        if ui
+                                            .add_sized(
+                                                Vec2::new(56.0, 22.0),
+                                                egui::DragValue::new(&mut line.period)
+                                                    .range(1..=1000)
+                                                    .speed(1.0),
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                        if can_remove {
+                                            let (drect, dresp) = ui.allocate_exact_size(
+                                                Vec2::splat(18.0),
+                                                Sense::click(),
+                                            );
+                                            if dresp.hovered() {
+                                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                            }
+                                            draw_close_icon(
+                                                ui.painter(),
+                                                drect.shrink(4.0),
+                                                if dresp.hovered() {
+                                                    palette.bear
+                                                } else {
+                                                    palette.text_muted
+                                                },
+                                            );
+                                            if dresp.on_hover_text("删除").clicked() {
+                                                remove_idx = Some(idx);
+                                            }
+                                        }
+                                    });
+                                }
+                                if let Some(idx) = remove_idx {
+                                    self.config.ema.lines.remove(idx);
+                                    changed = true;
+                                }
+                                if self.config.ema.lines.len() < MAX_EMA_LINES {
+                                    ui.separator();
+                                    if ui.button("+ 添加 EMA").clicked() {
+                                        self.config.ema.add_line();
+                                        self.config.ema.enabled = true;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        }
+
+                        // PA (Al Brooks Price Action)
+                        let pa_expanded = self.expanded_indicator == Some(IndicatorSection::Pa);
+                        let (toggled, clicked) = indicator_section_header(
+                            ui,
+                            ctx,
+                            &mut self.config.pa.enabled,
+                            "PA 价格行为",
+                            pa_expanded,
+                            palette,
+                        );
+                        changed |= toggled;
+                        if clicked {
+                            self.expanded_indicator = if pa_expanded {
+                                None
+                            } else {
+                                Some(IndicatorSection::Pa)
+                            };
+                        }
+                        if self.expanded_indicator == Some(IndicatorSection::Pa) {
+                            detail_frame.show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                changed |= ui
+                                    .checkbox(
+                                        &mut self.config.pa.ema_filter,
+                                        "结合 EMA20 趋势过滤",
+                                    )
+                                    .changed();
+                                let ema20_visible = self.config.ema.enabled
+                                    && self
+                                        .config
+                                        .ema
+                                        .lines
+                                        .iter()
+                                        .any(|l| l.enabled && l.period == 20);
+                                if (self.config.pa.ema_filter || self.config.pa.show_gap_bar)
+                                    && !ema20_visible
+                                {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(18.0);
+                                        if ui
+                                            .small_button("同时显示 EMA20 均线")
+                                            .on_hover_text("开启 EMA20 曲线，方便对照回调位置")
+                                            .clicked()
+                                        {
+                                            self.config.ema.enabled = true;
+                                            if let Some(l) = self
+                                                .config
+                                                .ema
+                                                .lines
+                                                .iter_mut()
+                                                .find(|l| l.period == 20)
+                                            {
+                                                l.enabled = true;
+                                            } else if self.config.ema.lines.len() < MAX_EMA_LINES {
+                                                self.config
+                                                    .ema
+                                                    .lines
+                                                    .insert(0, EmaLine::default());
+                                            }
+                                            changed = true;
+                                        }
+                                    });
+                                }
+                                ui.separator();
+                                changed |= ui
+                                    .checkbox(
+                                        &mut self.config.pa.show_gap_bar,
+                                        "显示 20 根均线缺口 (20GB)",
+                                    )
+                                    .on_hover_text(
+                                        "价格在 EMA20 单侧连续运行 ≥20 根后首次回踩 EMA20 的高胜率顺势信号",
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(
+                                        &mut self.config.pa.show_h2_l2,
+                                        "显示 H2 / L2 (二次回调)",
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(
+                                        &mut self.config.pa.show_h1_l1,
+                                        "显示 H1 / L1 (首次回调)",
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(
+                                        &mut self.config.pa.show_bo_bp,
+                                        "显示 突破回调 (BO / BP)",
+                                    )
+                                    .changed();
+                                if self.config.pa.show_bo_bp {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(14.0);
+                                        changed |= ui
+                                            .checkbox(
+                                                &mut self.config.pa.show_active_bo,
+                                                "显示待回踩突破位",
+                                            )
+                                            .changed();
+                                    });
+                                }
+                                changed |= ui
+                                    .checkbox(
+                                        &mut self.config.pa.show_trade_plan,
+                                        "显示参考入场 / 止损 / 目标",
+                                    )
+                                    .changed();
+                                if self.config.pa.show_trade_plan {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(14.0);
+                                        ui.label(
+                                            RichText::new("盈亏比")
+                                                .size(11.0)
+                                                .color(palette.text_secondary),
+                                        );
+                                        for (rr, label) in [
+                                            (PaRiskReward::R1_5, "1:1.5"),
+                                            (PaRiskReward::R2, "1:2"),
+                                            (PaRiskReward::R3, "1:3"),
+                                        ] {
+                                            if ui
+                                                .selectable_label(
+                                                    self.config.pa.risk_reward == rr,
+                                                    label,
+                                                )
+                                                .clicked()
+                                                && self.config.pa.risk_reward != rr
+                                            {
+                                                self.config.pa.risk_reward = rr;
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                }
+                                ui.separator();
+                                ui.label(
+                                    RichText::new("过滤强度 (ATR · 适用 5m/15m/1h)")
+                                        .size(11.0)
+                                        .color(palette.text_secondary),
+                                );
+                                ui.horizontal(|ui| {
+                                    for (mode, label) in [
+                                        (PaSensitivity::Relaxed, "宽松"),
+                                        (PaSensitivity::Standard, "标准"),
+                                        (PaSensitivity::Strict, "严格"),
+                                    ] {
+                                        if ui
+                                            .selectable_label(
+                                                self.config.pa.sensitivity == mode,
+                                                label,
+                                            )
+                                            .clicked()
+                                            && self.config.pa.sensitivity != mode
+                                        {
+                                            self.config.pa.sensitivity = mode;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new("最大显示数量")
+                                        .size(11.0)
+                                        .color(palette.text_secondary),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("H/L")
+                                            .size(11.0)
+                                            .color(palette.text_secondary),
+                                    );
+                                    changed |= ui
+                                        .add_sized(
+                                            Vec2::new(42.0, 22.0),
+                                            egui::DragValue::new(&mut self.config.pa.max_hl_signals)
+                                                .range(2..=40)
+                                                .speed(0.3),
+                                        )
+                                        .changed();
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new("BO/BP")
+                                            .size(11.0)
+                                            .color(palette.text_secondary),
+                                    );
+                                    changed |= ui
+                                        .add_sized(
+                                            Vec2::new(42.0, 22.0),
+                                            egui::DragValue::new(&mut self.config.pa.max_bo_bp)
+                                                .range(1..=20)
+                                                .speed(0.2),
+                                        )
+                                        .changed();
+                                });
+                            });
+                        }
+
+                        // Chart trading overlays quick toggles
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new("图表交易叠加")
+                                .size(11.0)
+                                .color(palette.text_muted),
+                        );
+                        changed |= ui
+                            .checkbox(&mut self.config.show_chart_positions, "显示持仓与强平线")
+                            .changed();
+                        changed |= ui
+                            .checkbox(&mut self.config.show_chart_orders, "显示挂单与止盈止损线")
+                            .changed();
+                    });
+                if changed {
+                    self.save_config();
+                }
+            },
+        );
+    }
+
+    fn render_top_bar_utilities(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        portrait: bool,
+        palette: &ThemePalette,
+    ) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+
+            // Trade drawer toggle
+            let trade_label = if !portrait {
+                if let Some(u) = self.balances.iter().find(|b| b.asset == "USDT") {
+                    format!("交易 · {:.0}U", u.available_balance)
+                } else {
+                    "交易".to_string()
+                }
+            } else if !self.positions.is_empty() {
+                format!("交易 · {}", self.positions.len())
+            } else {
+                "交易".to_string()
+            };
+            let trade_resp = ui.add(
+                egui::Button::new(RichText::new(trade_label).size(12.0).color(
+                    if self.show_trade_panels {
+                        Color32::WHITE
+                    } else {
+                        palette.text_primary
+                    },
+                ))
+                .fill(if self.show_trade_panels {
+                    palette.accent
+                } else {
+                    palette.surface_bg
+                })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if self.show_trade_panels {
+                        palette.accent
+                    } else {
+                        palette.border
+                    },
+                ))
+                .rounding(Rounding::same(7.0))
+                .min_size(Vec2::new(54.0, 26.0)),
+            );
+            if trade_resp.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if trade_resp
+                .on_hover_text("展开 / 收起下单面板与持仓挂单列表")
+                .clicked()
+            {
+                self.show_trade_panels = !self.show_trade_panels;
+            }
+
+            // Settings gear button (consolidates Chart, Proxy, API & Updates)
+            let has_update = matches!(
+                &self.update_state,
+                UpdateState::Result(info) if info.has_update
+            );
+            let settings_resp = top_icon_button(
+                ui,
+                self.show_settings_modal,
+                if has_update {
+                    "发现新版本！点击打开「设置 → 关于与更新」"
+                } else if cfg!(target_os = "macos") {
+                    "设置 (Cmd+,)"
+                } else {
+                    "设置 (Ctrl+,)"
+                },
+                palette,
+                draw_settings_icon,
+            );
+            if has_update {
+                ui.painter().circle_filled(
+                    Pos2::new(
+                        settings_resp.rect.right() - 4.0,
+                        settings_resp.rect.top() + 5.0,
+                    ),
+                    3.5,
+                    palette.bull,
+                );
+            }
+            if settings_resp.clicked() {
+                if has_update {
+                    self.settings_tab = SettingsTab::About;
+                }
+                self.show_settings_modal = !self.show_settings_modal;
+            }
+
+            // Theme icon toggle
+            let is_dark = self.config.theme == ThemeMode::Dark;
+            if top_icon_button(
+                ui,
+                false,
+                if is_dark {
+                    "切换到白天主题"
+                } else {
+                    "切换到夜晚主题"
+                },
+                palette,
+                if is_dark {
+                    draw_sun_icon
+                } else {
+                    draw_moon_icon
+                },
+            )
+            .clicked()
+            {
+                self.config.theme = self.config.theme.toggle();
+                self.save_config();
+            }
+
+            // Minimal connection status pill
+            let (status_txt, dot_color, tip) = match &self.status {
+                ConnectionStatus::Live => (
+                    "实时",
+                    palette.bull,
+                    "Binance 合约行情已连接（点击重连）".to_string(),
+                ),
+                ConnectionStatus::Connecting => (
+                    "连接中",
+                    palette.warning,
+                    "正在连接 Binance 合约行情...".to_string(),
+                ),
+                ConnectionStatus::Error(err) => (
+                    "失败",
+                    palette.bear,
+                    format!("{err}\n（点击重连或前往「设置 → 网络与代理」）"),
+                ),
+                ConnectionStatus::Disconnected => {
+                    ("离线", palette.text_muted, "未连接（点击重连）".to_string())
+                }
+            };
+            if portrait {
+                let (st_rect, st_resp) =
+                    ui.allocate_exact_size(Vec2::new(22.0, 26.0), Sense::click());
+                if ui.is_rect_visible(st_rect) {
+                    if st_resp.hovered() {
+                        ui.painter()
+                            .rect_filled(st_rect, Rounding::same(6.0), palette.hover_bg);
+                    }
+                    ui.painter().circle_filled(st_rect.center(), 4.0, dot_color);
+                }
+                if st_resp.on_hover_text(tip).clicked() {
+                    self.switch_feed(ctx, false);
+                }
+            } else {
+                let st_g = ui.painter().layout_no_wrap(
+                    status_txt.to_string(),
+                    egui::FontId::proportional(11.5),
+                    palette.text_secondary,
+                );
+                let (st_rect, st_resp) =
+                    ui.allocate_exact_size(Vec2::new(st_g.size().x + 22.0, 26.0), Sense::click());
+                if ui.is_rect_visible(st_rect) {
+                    if st_resp.hovered() {
+                        ui.painter()
+                            .rect_filled(st_rect, Rounding::same(6.0), palette.hover_bg);
+                    }
+                    ui.painter().circle_filled(
+                        Pos2::new(st_rect.left() + 8.0, st_rect.center().y),
+                        3.3,
+                        dot_color,
+                    );
+                    ui.painter().galley(
+                        Pos2::new(
+                            st_rect.left() + 16.0,
+                            st_rect.center().y - st_g.size().y * 0.5,
+                        ),
+                        st_g,
+                        if st_resp.hovered() {
+                            palette.text_primary
+                        } else {
+                            palette.text_secondary
+                        },
+                    );
+                }
+                if st_resp.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if st_resp.on_hover_text(tip).clicked() {
+                    self.switch_feed(ctx, false);
+                }
+            }
+
+            // Subtle indicator badge when API is synced (landscape/PC)
+            if !portrait && self.trade_status == TradeConnectionStatus::Synced {
+                self.render_api_synced_badge(ui, palette);
+            }
+        });
+    }
+
+    fn render_api_synced_badge(&mut self, ui: &mut egui::Ui, palette: &ThemePalette) {
+        let api_g = ui.painter().layout_no_wrap(
+            "API".to_string(),
+            egui::FontId::proportional(11.0),
+            palette.bull,
+        );
+        let (ar, aresp) =
+            ui.allocate_exact_size(Vec2::new(api_g.size().x + 12.0, 22.0), Sense::click());
+        if ui.is_rect_visible(ar) {
+            ui.painter().rect_filled(
+                ar,
+                Rounding::same(6.0),
+                Color32::from_rgba_unmultiplied(
+                    palette.bull.r(),
+                    palette.bull.g(),
+                    palette.bull.b(),
+                    26,
+                ),
+            );
+            ui.painter()
+                .galley(ar.center() - api_g.size() * 0.5, api_g, palette.bull);
+        }
+        if aresp
+            .on_hover_text("实盘 API 已同步（点击打开设置）")
+            .clicked()
+        {
+            self.settings_tab = SettingsTab::Api;
+            self.show_settings_modal = true;
+        }
+    }
+
     fn render_top_bar(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
+        let portrait = is_portrait_viewport(ctx);
+        let compact_bar = ctx.screen_rect().width() < 780.0;
         let top_frame = Frame::none()
             .fill(palette.panel_bg)
-            .inner_margin(Margin::symmetric(10.0, 0.0));
+            .inner_margin(Margin::symmetric(10.0, if portrait { 4.0 } else { 0.0 }));
         egui::TopBottomPanel::top("top_bar")
             .frame(top_frame)
-            .exact_height(40.0)
+            .exact_height(if portrait { 74.0 } else { 42.0 })
             .show_separator_line(false)
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
+                let bottom_y = rect.bottom() + if portrait { 4.0 } else { 0.0 };
                 ui.painter().line_segment(
                     [
-                        Pos2::new(rect.left() - 10.0, rect.bottom()),
-                        Pos2::new(rect.right() + 10.0, rect.bottom()),
+                        Pos2::new(rect.left() - 10.0, bottom_y),
+                        Pos2::new(rect.right() + 10.0, bottom_y),
                     ],
                     Stroke::new(1.0_f32, palette.border),
                 );
 
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-
-                    // TradingView-style Symbol Search trigger button
-                    let compact_bar = ctx.screen_rect().width() < 780.0;
-                    let sym_label = self.config.symbol.as_str();
-                    let sym_g = ui.painter().layout_no_wrap(
-                        sym_label.to_string(),
-                        egui::FontId::proportional(13.0),
-                        palette.text_primary,
-                    );
-                    let tag_g = (!compact_bar).then(|| {
-                        ui.painter().layout_no_wrap(
-                            "永续".to_string(),
-                            egui::FontId::proportional(10.5),
-                            palette.text_muted,
-                        )
-                    });
-                    let tag_extra = tag_g.as_ref().map_or(0.0, |g| 6.0 + g.size().x);
-                    let btn_w = 16.0 + 6.0 + sym_g.size().x + tag_extra + 14.0;
-                    let (srect, sresp) =
-                        ui.allocate_exact_size(Vec2::new(btn_w, 28.0), Sense::click());
-                    if ui.is_rect_visible(srect) {
-                        if sresp.hovered() || self.show_symbol_modal {
-                            ui.painter()
-                                .rect_filled(srect, Rounding::same(4.0), palette.hover_bg);
-                        }
-                        let icon_r = Rect::from_center_size(
-                            Pos2::new(srect.left() + 13.0, srect.center().y),
-                            Vec2::splat(13.5),
-                        );
-                        draw_search_icon(ui.painter(), icon_r, palette.text_secondary);
-                        let tx = srect.left() + 26.0;
-                        let tw = sym_g.size().x;
-                        ui.painter().galley(
-                            Pos2::new(tx, srect.center().y - sym_g.size().y * 0.5),
-                            sym_g,
-                            palette.text_primary,
-                        );
-                        if let Some(tag_g) = tag_g {
-                            ui.painter().galley(
-                                Pos2::new(tx + tw + 6.0, srect.center().y - tag_g.size().y * 0.5),
-                                tag_g,
-                                palette.text_muted,
-                            );
-                        }
-                    }
-                    if sresp.hovered() {
-                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if sresp
-                        .on_hover_text(if cfg!(target_os = "macos") {
-                            "搜索并切换合约 (Cmd+K)"
-                        } else {
-                            "搜索并切换合约 (Ctrl+K)"
-                        })
-                        .clicked()
-                    {
-                        self.symbol_input.clear();
-                        self.show_symbol_modal = true;
-                        self.focus_symbol_input = true;
-                    }
-
-                    toolbar_divider(ui, palette);
-
-                    // Timeframes
-                    const MAIN_TFS: [Timeframe; 7] = [
-                        Timeframe::M1,
-                        Timeframe::M5,
-                        Timeframe::M15,
-                        Timeframe::H1,
-                        Timeframe::H4,
-                        Timeframe::D1,
-                        Timeframe::W1,
-                    ];
-                    let extra_active = !MAIN_TFS.contains(&self.config.timeframe);
-                    for tf in MAIN_TFS {
-                        let selected = self.config.timeframe == tf;
-                        if pill_button(ui, tf.as_str(), selected, palette).clicked() && !selected {
-                            self.config.timeframe = tf;
-                            self.switch_feed(ctx, false);
-                        }
-                    }
-                    let (mrect, mresp) = ui.allocate_exact_size(
-                        Vec2::new(if extra_active { 42.0 } else { 22.0 }, 26.0),
-                        Sense::click(),
-                    );
-                    if ui.is_rect_visible(mrect) {
-                        if extra_active {
-                            ui.painter().rect_filled(
-                                mrect,
-                                Rounding::same(4.0),
-                                palette.active_fill,
-                            );
-                        } else if mresp.hovered() {
-                            ui.painter()
-                                .rect_filled(mrect, Rounding::same(4.0), palette.hover_bg);
-                        }
-                        if extra_active {
-                            ui.painter().text(
-                                mrect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                format!("{} ▾", self.config.timeframe.as_str()),
-                                egui::FontId::proportional(11.5),
-                                palette.active_text,
-                            );
-                        } else {
-                            draw_chevron_down(
-                                ui.painter(),
-                                Rect::from_center_size(mrect.center(), Vec2::splat(12.0)),
-                                if mresp.hovered() {
-                                    palette.text_primary
-                                } else {
-                                    palette.text_secondary
-                                },
-                            );
-                        }
-                    }
-                    if mresp.hovered() {
-                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    let menu_id = ui.make_persistent_id("more_tf_menu");
-                    let mresp = mresp.on_hover_text("更多周期");
-                    if mresp.clicked() {
-                        ui.memory_mut(|m| m.toggle_popup(menu_id));
-                    }
-                    egui::popup_below_widget(
-                        ui,
-                        menu_id,
-                        &mresp,
-                        egui::PopupCloseBehavior::CloseOnClick,
-                        |ui| {
-                            ui.set_min_width(72.0);
-                            for tf in [Timeframe::M3, Timeframe::M30, Timeframe::H2, Timeframe::H12]
-                            {
-                                let selected = self.config.timeframe == tf;
-                                if ui.selectable_label(selected, tf.as_str()).clicked() {
-                                    self.config.timeframe = tf;
-                                    self.switch_feed(ctx, false);
-                                }
-                            }
-                        },
-                    );
-
-                    toolbar_divider(ui, palette);
-
-                    // Candle style icon toggle
-                    let is_hollow = self.config.candle_style == CandleStyle::Hollow;
-                    if top_icon_button(
-                        ui,
-                        is_hollow,
-                        if is_hollow {
-                            "当前：空心 K 线（点击切换实心）"
-                        } else {
-                            "当前：实心 K 线（点击切换空心）"
-                        },
-                        palette,
-                        |painter, r, fg| draw_candles_icon(painter, r, fg, is_hollow),
-                    )
-                    .clicked()
-                    {
-                        self.config.candle_style = self.config.candle_style.toggle();
-                        self.save_config();
-                    }
-
-                    toolbar_divider(ui, palette);
-
-                    // FVG / IFVG indicator toggle & options menu
-                    if pill_button(ui, "FVG", self.config.fvg.enabled, palette)
-                        .on_hover_text("开启 / 关闭 FVG 与 IFVG 缺口识别")
-                        .clicked()
-                    {
-                        self.config.fvg.enabled = !self.config.fvg.enabled;
-                        self.save_config();
-                    }
-                    let (frect, fresp) =
-                        ui.allocate_exact_size(Vec2::new(20.0, 26.0), Sense::click());
-                    if ui.is_rect_visible(frect) {
-                        if fresp.hovered() {
-                            ui.painter()
-                                .rect_filled(frect, Rounding::same(4.0), palette.hover_bg);
-                        }
-                        draw_chevron_down(
-                            ui.painter(),
-                            Rect::from_center_size(frect.center(), Vec2::splat(12.0)),
-                            if self.config.fvg.enabled {
-                                palette.active_text
-                            } else if fresp.hovered() {
-                                palette.text_primary
-                            } else {
-                                palette.text_secondary
-                            },
-                        );
-                    }
-                    if fresp.hovered() {
-                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    let fvg_menu_id = ui.make_persistent_id("fvg_options_menu");
-                    let fresp = fresp.on_hover_text("FVG / IFVG 设置");
-                    if fresp.clicked() {
-                        ui.memory_mut(|m| m.toggle_popup(fvg_menu_id));
-                    }
-                    egui::popup_below_widget(
-                        ui,
-                        fvg_menu_id,
-                        &fresp,
-                        egui::PopupCloseBehavior::CloseOnClickOutside,
-                        |ui| {
-                            ui.set_min_width(196.0);
-                            let mut changed = false;
-                            changed |= ui
-                                .checkbox(&mut self.config.fvg.enabled, "启用 FVG 识别")
-                                .changed();
-                            changed |= ui
-                                .checkbox(&mut self.config.fvg.show_ifvg, "显示 IFVG (反转缺口)")
-                                .changed();
-                            changed |= ui
-                                .checkbox(&mut self.config.fvg.show_filled, "保留已回补缺口 (淡化)")
-                                .changed();
-                            ui.separator();
-                            ui.label(
-                                RichText::new("完全回补判定")
-                                    .size(11.0)
-                                    .color(palette.text_secondary),
-                            );
-                            ui.horizontal(|ui| {
-                                for (mode, label) in [
-                                    (FvgMitigationMode::Wick, "影线回补"),
-                                    (FvgMitigationMode::Close, "收盘回补"),
-                                ] {
-                                    if ui
-                                        .selectable_label(
-                                            self.config.fvg.mitigation_mode == mode,
-                                            label,
-                                        )
-                                        .clicked()
-                                        && self.config.fvg.mitigation_mode != mode
-                                    {
-                                        self.config.fvg.mitigation_mode = mode;
-                                        changed = true;
-                                    }
-                                }
-                            });
-                            ui.add_space(2.0);
-                            ui.label(
-                                RichText::new("最小缺口过滤 (ATR)")
-                                    .size(11.0)
-                                    .color(palette.text_secondary),
-                            );
-                            ui.horizontal(|ui| {
-                                for (mode, label) in [
-                                    (FvgThresholdMode::Off, "关闭"),
-                                    (FvgThresholdMode::Low, "低"),
-                                    (FvgThresholdMode::Medium, "中"),
-                                    (FvgThresholdMode::High, "高"),
-                                ] {
-                                    if ui
-                                        .selectable_label(self.config.fvg.threshold == mode, label)
-                                        .clicked()
-                                        && self.config.fvg.threshold != mode
-                                    {
-                                        self.config.fvg.threshold = mode;
-                                        changed = true;
-                                    }
-                                }
-                            });
-                            ui.add_space(2.0);
-                            ui.label(
-                                RichText::new("最大显示数量")
-                                    .size(11.0)
-                                    .color(palette.text_secondary),
-                            );
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("FVG")
-                                        .size(11.0)
-                                        .color(palette.text_secondary),
-                                );
-                                changed |= ui
-                                    .add_sized(
-                                        Vec2::new(42.0, 22.0),
-                                        egui::DragValue::new(&mut self.config.fvg.max_fvg)
-                                            .range(1..=30)
-                                            .speed(0.2),
-                                    )
-                                    .changed();
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new("IFVG")
-                                        .size(11.0)
-                                        .color(palette.text_secondary),
-                                );
-                                changed |= ui
-                                    .add_sized(
-                                        Vec2::new(42.0, 22.0),
-                                        egui::DragValue::new(&mut self.config.fvg.max_ifvg)
-                                            .range(1..=30)
-                                            .speed(0.2),
-                                    )
-                                    .changed();
-                            });
-                            if changed {
-                                self.save_config();
-                            }
-                        },
-                    );
-
-                    // EMA indicator toggle & options menu
-                    if pill_button(ui, "EMA", self.config.ema.enabled, palette)
-                        .on_hover_text("开启 / 关闭 EMA 均线指标")
-                        .clicked()
-                    {
-                        self.config.ema.enabled = !self.config.ema.enabled;
-                        self.save_config();
-                    }
-                    let (erect, eresp) =
-                        ui.allocate_exact_size(Vec2::new(20.0, 26.0), Sense::click());
-                    if ui.is_rect_visible(erect) {
-                        if eresp.hovered() {
-                            ui.painter()
-                                .rect_filled(erect, Rounding::same(4.0), palette.hover_bg);
-                        }
-                        draw_chevron_down(
-                            ui.painter(),
-                            Rect::from_center_size(erect.center(), Vec2::splat(12.0)),
-                            if self.config.ema.enabled {
-                                palette.active_text
-                            } else if eresp.hovered() {
-                                palette.text_primary
-                            } else {
-                                palette.text_secondary
-                            },
-                        );
-                    }
-                    if eresp.hovered() {
-                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    let ema_menu_id = ui.make_persistent_id("ema_options_menu");
-                    let eresp = eresp.on_hover_text("EMA 参数设置");
-                    if eresp.clicked() {
-                        ui.memory_mut(|m| m.toggle_popup(ema_menu_id));
-                    }
-                    egui::popup_below_widget(
-                        ui,
-                        ema_menu_id,
-                        &eresp,
-                        egui::PopupCloseBehavior::CloseOnClickOutside,
-                        |ui| {
-                            ui.set_min_width(196.0);
-                            let mut changed = false;
-                            changed |= ui
-                                .checkbox(&mut self.config.ema.enabled, "启用 EMA 均线")
-                                .changed();
-                            ui.separator();
-
-                            let can_remove = self.config.ema.lines.len() > 1;
-                            let mut remove_idx = None;
-                            for (idx, line) in self.config.ema.lines.iter_mut().enumerate() {
-                                ui.horizontal(|ui| {
-                                    changed |= ui.checkbox(&mut line.enabled, "").changed();
-                                    let (crect, cresp) =
-                                        ui.allocate_exact_size(Vec2::splat(14.0), Sense::click());
-                                    ui.painter().rect_filled(
-                                        crect,
-                                        Rounding::same(3.0),
-                                        line.color32(),
-                                    );
-                                    if cresp.hovered() {
-                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                    }
-                                    if cresp.on_hover_text("点击切换颜色").clicked() {
-                                        line.cycle_color();
-                                        changed = true;
-                                    }
-                                    ui.label(
-                                        RichText::new("EMA")
-                                            .size(11.5)
-                                            .color(palette.text_secondary),
-                                    );
-                                    if ui
-                                        .add_sized(
-                                            Vec2::new(56.0, 22.0),
-                                            egui::DragValue::new(&mut line.period)
-                                                .range(1..=1000)
-                                                .speed(1.0),
-                                        )
-                                        .changed()
-                                    {
-                                        changed = true;
-                                    }
-                                    if can_remove {
-                                        let (drect, dresp) = ui
-                                            .allocate_exact_size(Vec2::splat(18.0), Sense::click());
-                                        if dresp.hovered() {
-                                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                        }
-                                        draw_close_icon(
-                                            ui.painter(),
-                                            drect.shrink(4.0),
-                                            if dresp.hovered() {
-                                                palette.bear
-                                            } else {
-                                                palette.text_muted
-                                            },
-                                        );
-                                        if dresp.on_hover_text("删除").clicked() {
-                                            remove_idx = Some(idx);
-                                        }
-                                    }
-                                });
-                            }
-                            if let Some(idx) = remove_idx {
-                                self.config.ema.lines.remove(idx);
-                                changed = true;
-                            }
-                            if self.config.ema.lines.len() < MAX_EMA_LINES {
-                                ui.separator();
-                                if ui.button("+ 添加 EMA").clicked() {
-                                    self.config.ema.add_line();
-                                    self.config.ema.enabled = true;
-                                    changed = true;
-                                }
-                            }
-                            if changed {
-                                self.save_config();
-                            }
-                        },
-                    );
-
-                    // Al Brooks Price Action (H1/H2, L1/L2, BO/BP, 20GB + EMA20) toggle & options menu
-                    if pill_button(ui, "PA", self.config.pa.enabled, palette)
-                        .on_hover_text(
-                            "开启 / 关闭 Price Action 结构识别 (H1/H2, L1/L2, BO/BP, 20GB)",
-                        )
-                        .clicked()
-                    {
-                        self.config.pa.enabled = !self.config.pa.enabled;
-                        self.save_config();
-                    }
-                    let (prect, presp) =
-                        ui.allocate_exact_size(Vec2::new(20.0, 26.0), Sense::click());
-                    if ui.is_rect_visible(prect) {
-                        if presp.hovered() {
-                            ui.painter()
-                                .rect_filled(prect, Rounding::same(4.0), palette.hover_bg);
-                        }
-                        draw_chevron_down(
-                            ui.painter(),
-                            Rect::from_center_size(prect.center(), Vec2::splat(12.0)),
-                            if self.config.pa.enabled {
-                                palette.active_text
-                            } else if presp.hovered() {
-                                palette.text_primary
-                            } else {
-                                palette.text_secondary
-                            },
-                        );
-                    }
-                    if presp.hovered() {
-                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    let pa_menu_id = ui.make_persistent_id("pa_options_menu");
-                    let presp = presp.on_hover_text("Price Action 设置");
-                    if presp.clicked() {
-                        ui.memory_mut(|m| m.toggle_popup(pa_menu_id));
-                    }
-                    egui::popup_below_widget(
-                        ui,
-                        pa_menu_id,
-                        &presp,
-                        egui::PopupCloseBehavior::CloseOnClickOutside,
-                        |ui| {
-                            let max_popup_h = (ctx.screen_rect().height() - 60.0).max(180.0);
-                            let mut changed = false;
-                            egui::ScrollArea::vertical()
-                                .max_height(max_popup_h)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    ui.set_min_width(218.0);
-                                    changed |= ui
-                                        .checkbox(
-                                            &mut self.config.pa.enabled,
-                                            "启用 Price Action 识别",
-                                        )
-                                        .changed();
-                                    changed |= ui
-                                        .checkbox(
-                                            &mut self.config.pa.ema_filter,
-                                            "结合 EMA20 趋势过滤",
-                                        )
-                                        .changed();
-                                    let ema20_visible = self.config.ema.enabled
-                                        && self
-                                            .config
-                                            .ema
-                                            .lines
-                                            .iter()
-                                            .any(|l| l.enabled && l.period == 20);
-                                    if (self.config.pa.ema_filter || self.config.pa.show_gap_bar)
-                                        && !ema20_visible
-                                    {
-                                        ui.horizontal(|ui| {
-                                            ui.add_space(18.0);
-                                            if ui
-                                                .small_button("同时显示 EMA20 均线")
-                                                .on_hover_text("开启 EMA20 曲线，方便对照回调位置")
-                                                .clicked()
-                                            {
-                                                self.config.ema.enabled = true;
-                                                if let Some(l) = self
-                                                    .config
-                                                    .ema
-                                                    .lines
-                                                    .iter_mut()
-                                                    .find(|l| l.period == 20)
-                                                {
-                                                    l.enabled = true;
-                                                } else if self.config.ema.lines.len()
-                                                    < MAX_EMA_LINES
-                                                {
-                                                    self.config
-                                                        .ema
-                                                        .lines
-                                                        .insert(0, EmaLine::default());
-                                                }
-                                                changed = true;
-                                            }
-                                        });
-                                    }
-                                    ui.separator();
-                                    changed |= ui
-                                        .checkbox(
-                                            &mut self.config.pa.show_gap_bar,
-                                            "显示 20 根均线缺口 (20GB)",
-                                        )
-                                        .on_hover_text(
-                                            "价格在 EMA20 单侧连续运行 ≥20 根后首次回踩 EMA20 的高胜率顺势信号",
-                                        )
-                                        .changed();
-                                    changed |= ui
-                                        .checkbox(
-                                            &mut self.config.pa.show_h2_l2,
-                                            "显示 H2 / L2 (二次回调)",
-                                        )
-                                        .changed();
-                                    changed |= ui
-                                        .checkbox(
-                                            &mut self.config.pa.show_h1_l1,
-                                            "显示 H1 / L1 (首次回调)",
-                                        )
-                                        .changed();
-                                    changed |= ui
-                                        .checkbox(
-                                            &mut self.config.pa.show_bo_bp,
-                                            "显示 突破回调 (BO / BP)",
-                                        )
-                                        .changed();
-                                    if self.config.pa.show_bo_bp {
-                                        ui.horizontal(|ui| {
-                                            ui.add_space(14.0);
-                                            changed |= ui
-                                                .checkbox(
-                                                    &mut self.config.pa.show_active_bo,
-                                                    "显示待回踩突破位",
-                                                )
-                                                .changed();
-                                        });
-                                    }
-                                    changed |= ui
-                                        .checkbox(
-                                            &mut self.config.pa.show_trade_plan,
-                                            "显示参考入场 / 止损 / 目标",
-                                        )
-                                        .changed();
-                                    if self.config.pa.show_trade_plan {
-                                        ui.horizontal(|ui| {
-                                            ui.add_space(14.0);
-                                            ui.label(
-                                                RichText::new("盈亏比")
-                                                    .size(11.0)
-                                                    .color(palette.text_secondary),
-                                            );
-                                            for (rr, label) in [
-                                                (PaRiskReward::R1_5, "1:1.5"),
-                                                (PaRiskReward::R2, "1:2"),
-                                                (PaRiskReward::R3, "1:3"),
-                                            ] {
-                                                if ui
-                                                    .selectable_label(
-                                                        self.config.pa.risk_reward == rr,
-                                                        label,
-                                                    )
-                                                    .clicked()
-                                                    && self.config.pa.risk_reward != rr
-                                                {
-                                                    self.config.pa.risk_reward = rr;
-                                                    changed = true;
-                                                }
-                                            }
-                                        });
-                                    }
-                                    ui.separator();
-                                    ui.label(
-                                        RichText::new("过滤强度 (ATR · 适用 5m/15m/1h)")
-                                            .size(11.0)
-                                            .color(palette.text_secondary),
-                                    );
-                                    ui.horizontal(|ui| {
-                                        for (mode, label) in [
-                                            (PaSensitivity::Relaxed, "宽松"),
-                                            (PaSensitivity::Standard, "标准"),
-                                            (PaSensitivity::Strict, "严格"),
-                                        ] {
-                                            if ui
-                                                .selectable_label(
-                                                    self.config.pa.sensitivity == mode,
-                                                    label,
-                                                )
-                                                .clicked()
-                                                && self.config.pa.sensitivity != mode
-                                            {
-                                                self.config.pa.sensitivity = mode;
-                                                changed = true;
-                                            }
-                                        }
-                                    });
-                                    ui.add_space(2.0);
-                                    ui.label(
-                                        RichText::new("最大显示数量")
-                                            .size(11.0)
-                                            .color(palette.text_secondary),
-                                    );
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("H/L")
-                                                .size(11.0)
-                                                .color(palette.text_secondary),
-                                        );
-                                        changed |= ui
-                                            .add_sized(
-                                                Vec2::new(42.0, 22.0),
-                                                egui::DragValue::new(
-                                                    &mut self.config.pa.max_hl_signals,
-                                                )
-                                                .range(2..=40)
-                                                .speed(0.3),
-                                            )
-                                            .changed();
-                                        ui.add_space(4.0);
-                                        ui.label(
-                                            RichText::new("BO/BP")
-                                                .size(11.0)
-                                                .color(palette.text_secondary),
-                                        );
-                                        changed |= ui
-                                            .add_sized(
-                                                Vec2::new(42.0, 22.0),
-                                                egui::DragValue::new(
-                                                    &mut self.config.pa.max_bo_bp,
-                                                )
-                                                .range(1..=20)
-                                                .speed(0.2),
-                                            )
-                                            .changed();
-                                    });
-                                });
-                            if changed {
-                                self.save_config();
-                            }
-                        },
-                    );
-
-                    // Right-aligned compact utility area
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if portrait {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    // Row 1: Symbol + Trade / Settings / Theme / Status
+                    ui.horizontal(|ui| {
+                        ui.set_height(31.0);
                         ui.spacing_mut().item_spacing.x = 4.0;
-
-                        // Trade drawer toggle
-                        let trade_label =
-                            if let Some(u) = self.balances.iter().find(|b| b.asset == "USDT") {
-                                format!("交易 · {:.0}U", u.available_balance)
-                            } else {
-                                "交易".to_string()
-                            };
-                        let trade_resp = ui.add(
-                            egui::Button::new(RichText::new(trade_label).size(12.0).color(
-                                if self.show_trade_panels {
-                                    Color32::WHITE
-                                } else {
-                                    palette.text_primary
-                                },
-                            ))
-                            .fill(if self.show_trade_panels {
-                                palette.accent
-                            } else {
-                                palette.surface_bg
-                            })
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                if self.show_trade_panels {
-                                    palette.accent
-                                } else {
-                                    palette.border
-                                },
-                            ))
-                            .rounding(Rounding::same(4.0))
-                            .min_size(Vec2::new(56.0, 26.0)),
-                        );
-                        if trade_resp.hovered() {
-                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if trade_resp
-                            .on_hover_text("展开 / 收起下单面板与持仓挂单列表")
-                            .clicked()
-                        {
-                            self.show_trade_panels = !self.show_trade_panels;
-                        }
-
-                        // Settings gear button (consolidates Chart, Proxy, API & Updates)
-                        let has_update = matches!(
-                            &self.update_state,
-                            UpdateState::Result(info) if info.has_update
-                        );
-                        let settings_resp = top_icon_button(
-                            ui,
-                            self.show_settings_modal,
-                            if has_update {
-                                "发现新版本！点击打开「设置 → 关于与更新」"
-                            } else if cfg!(target_os = "macos") {
-                                "设置 (Cmd+,)"
-                            } else {
-                                "设置 (Ctrl+,)"
-                            },
-                            palette,
-                            draw_settings_icon,
-                        );
-                        if has_update {
-                            ui.painter().circle_filled(
-                                Pos2::new(
-                                    settings_resp.rect.right() - 4.0,
-                                    settings_resp.rect.top() + 5.0,
-                                ),
-                                3.5,
-                                palette.bull,
-                            );
-                        }
-                        if settings_resp.clicked() {
-                            if has_update {
-                                self.settings_tab = SettingsTab::About;
-                            }
-                            self.show_settings_modal = !self.show_settings_modal;
-                        }
-
-                        // Theme icon toggle
-                        let is_dark = self.config.theme == ThemeMode::Dark;
-                        if top_icon_button(
-                            ui,
-                            false,
-                            if is_dark {
-                                "切换到白天主题"
-                            } else {
-                                "切换到夜晚主题"
-                            },
-                            palette,
-                            if is_dark {
-                                draw_sun_icon
-                            } else {
-                                draw_moon_icon
-                            },
-                        )
-                        .clicked()
-                        {
-                            self.config.theme = self.config.theme.toggle();
-                            self.save_config();
-                        }
-
-                        // Minimal connection status pill
-                        let (status_txt, dot_color, tip) = match &self.status {
-                            ConnectionStatus::Live => (
-                                "实时",
-                                palette.bull,
-                                "Binance 合约行情已连接（点击重连）".to_string(),
-                            ),
-                            ConnectionStatus::Connecting => (
-                                "连接中",
-                                palette.warning,
-                                "正在连接 Binance 合约行情...".to_string(),
-                            ),
-                            ConnectionStatus::Error(err) => (
-                                "失败",
-                                palette.bear,
-                                format!("{err}\n（点击重连或前往「设置 → 网络与代理」）"),
-                            ),
-                            ConnectionStatus::Disconnected => {
-                                ("离线", palette.text_muted, "未连接（点击重连）".to_string())
-                            }
-                        };
-                        let st_g = ui.painter().layout_no_wrap(
-                            status_txt.to_string(),
-                            egui::FontId::proportional(11.5),
-                            palette.text_secondary,
-                        );
-                        let (st_rect, st_resp) = ui.allocate_exact_size(
-                            Vec2::new(st_g.size().x + 22.0, 26.0),
-                            Sense::click(),
-                        );
-                        if ui.is_rect_visible(st_rect) {
-                            if st_resp.hovered() {
-                                ui.painter().rect_filled(
-                                    st_rect,
-                                    Rounding::same(4.0),
-                                    palette.hover_bg,
-                                );
-                            }
-                            ui.painter().circle_filled(
-                                Pos2::new(st_rect.left() + 8.0, st_rect.center().y),
-                                3.3,
-                                dot_color,
-                            );
-                            ui.painter().galley(
-                                Pos2::new(
-                                    st_rect.left() + 16.0,
-                                    st_rect.center().y - st_g.size().y * 0.5,
-                                ),
-                                st_g,
-                                if st_resp.hovered() {
-                                    palette.text_primary
-                                } else {
-                                    palette.text_secondary
-                                },
-                            );
-                        }
-                        if st_resp.hovered() {
-                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if st_resp.on_hover_text(tip).clicked() {
-                            self.switch_feed(ctx, false);
-                        }
-
-                        // Subtle indicator dot when API is synced
-                        if self.trade_status == TradeConnectionStatus::Synced {
-                            let api_g = ui.painter().layout_no_wrap(
-                                "API".to_string(),
-                                egui::FontId::proportional(11.0),
-                                palette.bull,
-                            );
-                            let (ar, aresp) = ui.allocate_exact_size(
-                                Vec2::new(api_g.size().x + 12.0, 22.0),
-                                Sense::click(),
-                            );
-                            if ui.is_rect_visible(ar) {
-                                ui.painter().rect_filled(
-                                    ar,
-                                    Rounding::same(4.0),
-                                    Color32::from_rgba_unmultiplied(
-                                        palette.bull.r(),
-                                        palette.bull.g(),
-                                        palette.bull.b(),
-                                        26,
-                                    ),
-                                );
-                                ui.painter().galley(
-                                    ar.center() - api_g.size() * 0.5,
-                                    api_g,
-                                    palette.bull,
-                                );
-                            }
-                            if aresp
-                                .on_hover_text("实盘 API 已同步（点击打开设置）")
-                                .clicked()
-                            {
-                                self.settings_tab = SettingsTab::Api;
-                                self.show_settings_modal = true;
-                            }
-                        }
+                        self.render_symbol_trigger_btn(ui, ctx, true, palette);
+                        self.render_top_bar_utilities(ui, ctx, true, palette);
                     });
-                });
+                    // Row 2: Timeframes + Candle style + Indicators + Tool rail toggle
+                    ui.horizontal(|ui| {
+                        ui.set_height(31.0);
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        self.render_timeframe_controls(ui, ctx, palette);
+                        toolbar_divider(ui, palette);
+                        self.render_candle_and_indicators(ui, ctx, palette);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if top_icon_button(
+                                ui,
+                                self.show_portrait_tool_rail,
+                                "展开 / 收起左侧画线工具栏",
+                                palette,
+                                |painter, r, fg| {
+                                    draw_tool_icon(painter, r, fg, ToolKind::TrendLine, palette)
+                                },
+                            )
+                            .clicked()
+                            {
+                                self.show_portrait_tool_rail = !self.show_portrait_tool_rail;
+                            }
+                            if self.trade_status == TradeConnectionStatus::Synced {
+                                self.render_api_synced_badge(ui, palette);
+                            }
+                        });
+                    });
+                } else {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        self.render_symbol_trigger_btn(ui, ctx, compact_bar, palette);
+                        toolbar_divider(ui, palette);
+                        self.render_timeframe_controls(ui, ctx, palette);
+                        toolbar_divider(ui, palette);
+                        self.render_candle_and_indicators(ui, ctx, palette);
+                        self.render_top_bar_utilities(ui, ctx, false, palette);
+                    });
+                }
             });
     }
 
@@ -1447,7 +1633,7 @@ impl MyRustTvApp {
                 Frame::none()
                     .fill(palette.panel_bg)
                     .stroke(Stroke::new(1.0_f32, palette.border_strong))
-                    .rounding(Rounding::same(8.0))
+                    .rounding(Rounding::same(12.0))
                     .inner_margin(Margin::same(0.0)),
             )
             .show(ctx, |ui| {
@@ -1737,12 +1923,17 @@ impl MyRustTvApp {
 
         let mut api_action = None;
         let mut cfg_dirty = false;
-        let modal_w = 620.0_f32.min((screen.width() - 24.0).max(320.0));
-        let modal_h = 440.0_f32.min((screen.height() - 24.0).max(240.0));
+        let modal_w = 620.0_f32.min((screen.width() - 24.0).max(300.0));
+        let modal_h = 460.0_f32.min((screen.height() - 28.0).max(260.0));
+        let narrow_settings = modal_w < 480.0;
         let header_h = 46.0_f32;
         let sidebar_w = if modal_w < 540.0 { 126.0 } else { 152.0 };
         let body_h = modal_h - header_h - 1.0;
-        let content_w = modal_w - sidebar_w - 1.0;
+        let content_w = if narrow_settings {
+            modal_w
+        } else {
+            modal_w - sidebar_w - 1.0
+        };
 
         egui::Window::new("设置")
             .id(egui::Id::new("unified_settings_window"))
@@ -1756,7 +1947,7 @@ impl MyRustTvApp {
                 Frame::none()
                     .fill(palette.panel_bg)
                     .stroke(Stroke::new(1.0_f32, palette.border_strong))
-                    .rounding(Rounding::same(8.0))
+                    .rounding(Rounding::same(12.0))
                     .inner_margin(Margin::same(0.0)),
             )
             .show(ctx, |ui| {
@@ -1776,17 +1967,14 @@ impl MyRustTvApp {
                                 .strong()
                                 .color(palette.text_primary),
                         );
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                ui.add_space(12.0);
-                                if top_icon_button(ui, false, "关闭 (Esc)", palette, draw_close_icon)
-                                    .clicked()
-                                {
-                                    close = true;
-                                }
-                            },
-                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(12.0);
+                            if top_icon_button(ui, false, "关闭 (Esc)", palette, draw_close_icon)
+                                .clicked()
+                            {
+                                close = true;
+                            }
+                        });
                     },
                 );
 
@@ -1794,368 +1982,175 @@ impl MyRustTvApp {
                 let (hdiv, _) = ui.allocate_exact_size(Vec2::new(modal_w, 1.0), Sense::hover());
                 ui.painter().rect_filled(hdiv, 0.0, palette.border);
 
-                // Two-column body with explicit vertical layouts inside both columns
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                if narrow_settings {
+                    // Compact horizontal tabs for mobile portrait
+                    let tab_bar_h = 38.0_f32;
+                    Frame::none()
+                        .inner_margin(Margin::symmetric(10.0, 6.0))
+                        .show(ui, |ui| {
+                            ui.set_width(modal_w - 20.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for (tab, label) in [
+                                    (SettingsTab::Chart, "图表"),
+                                    (SettingsTab::Network, "网络"),
+                                    (SettingsTab::Api, "实盘"),
+                                    (SettingsTab::About, "更新"),
+                                ] {
+                                    if pill_button(ui, label, self.settings_tab == tab, palette)
+                                        .clicked()
+                                    {
+                                        self.settings_tab = tab;
+                                    }
+                                }
+                            });
+                        });
+                    let (tdiv, _) = ui.allocate_exact_size(Vec2::new(modal_w, 1.0), Sense::hover());
+                    ui.painter().rect_filled(tdiv, 0.0, palette.border);
 
-                    // Left sidebar
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(sidebar_w, body_h),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            Frame::none()
-                                .inner_margin(Margin::symmetric(8.0, 10.0))
-                                .show(ui, |ui| {
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 4.0;
-                                        let item_w = sidebar_w - 16.0;
-                                        for (tab, label) in [
-                                            (SettingsTab::Chart, "图表与外观"),
-                                            (SettingsTab::Network, "网络与代理"),
-                                            (SettingsTab::Api, "实盘 API 与风控"),
-                                            (SettingsTab::About, "关于与更新"),
-                                        ] {
-                                            let selected = self.settings_tab == tab;
-                                            let (rr, rresp) = ui.allocate_exact_size(
-                                                Vec2::new(item_w, 34.0),
-                                                Sense::click(),
-                                            );
-                                            if ui.is_rect_visible(rr) {
-                                                let bg = if selected {
-                                                    palette.active_fill
-                                                } else if rresp.hovered() {
-                                                    palette.hover_bg
-                                                } else {
-                                                    Color32::TRANSPARENT
-                                                };
-                                                if bg != Color32::TRANSPARENT {
-                                                    ui.painter().rect_filled(rr, Rounding::same(4.0), bg);
-                                                }
-                                                if selected {
-                                                    let bar = Rect::from_min_max(
-                                                        Pos2::new(rr.left(), rr.top() + 7.0),
-                                                        Pos2::new(rr.left() + 3.0, rr.bottom() - 7.0),
-                                                    );
-                                                    ui.painter().rect_filled(bar, Rounding::same(1.5), palette.accent);
-                                                }
-                                                ui.painter().text(
-                                                    Pos2::new(rr.left() + 12.0, rr.center().y),
-                                                    egui::Align2::LEFT_CENTER,
-                                                    label,
-                                                    egui::FontId::proportional(12.5),
-                                                    if selected {
-                                                        palette.active_text
-                                                    } else if rresp.hovered() {
-                                                        palette.text_primary
-                                                    } else {
-                                                        palette.text_secondary
-                                                    },
-                                                );
-                                            }
-                                            if rresp.hovered() {
-                                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                            }
-                                            if rresp.clicked() {
-                                                self.settings_tab = tab;
-                                            }
-                                        }
-                                    });
-                                });
-                        },
-                    );
-
-                    // Vertical divider
-                    let (vdiv, _) = ui.allocate_exact_size(Vec2::new(1.0, body_h), Sense::hover());
-                    ui.painter().rect_filled(vdiv, 0.0, palette.border);
-
-                    // Right content area
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(content_w, body_h),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            Frame::none()
-                                .inner_margin(Margin::symmetric(20.0, 16.0))
-                                .show(ui, |ui| {
-                                    let inner_w = content_w - 40.0;
-                                    ui.vertical(|ui| {
+                    let scroll_h = (body_h - tab_bar_h - 1.0).max(120.0);
+                    Frame::none()
+                        .inner_margin(Margin::symmetric(16.0, 12.0))
+                        .show(ui, |ui| {
+                            let inner_w = modal_w - 32.0;
+                            ui.vertical(|ui| {
+                                ui.set_width(inner_w);
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("settings_content_scroll_narrow")
+                                    .max_height((scroll_h - 24.0).max(100.0))
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
                                         ui.set_width(inner_w);
-                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                                        egui::ScrollArea::vertical()
-                                            .id_salt("settings_content_scroll")
-                                            .max_height(body_h - 32.0)
-                                            .auto_shrink([false, false])
-                                            .show(ui, |ui| {
-                                                ui.set_width(inner_w);
-                                                match self.settings_tab {
-                                                    SettingsTab::Chart => {
-                                                        ui.label(
-                                                            RichText::new("外观与主题")
-                                                                .size(12.5)
-                                                                .strong()
-                                                                .color(palette.text_primary),
-                                                        );
-                                                        ui.add_space(4.0);
-                                                        ui.horizontal(|ui| {
-                                                            ui.label(
-                                                                RichText::new("界面主题")
-                                                                    .size(12.0)
-                                                                    .color(palette.text_secondary),
-                                                            );
-                                                            ui.with_layout(
-                                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                                |ui| {
-                                                                    if pill_button(
-                                                                        ui,
-                                                                        "白天",
-                                                                        self.config.theme == ThemeMode::Light,
-                                                                        palette,
-                                                                    )
-                                                                    .clicked()
-                                                                    {
-                                                                        self.config.theme = ThemeMode::Light;
-                                                                        cfg_dirty = true;
-                                                                    }
-                                                                    if pill_button(
-                                                                        ui,
-                                                                        "夜晚",
-                                                                        self.config.theme == ThemeMode::Dark,
-                                                                        palette,
-                                                                    )
-                                                                    .clicked()
-                                                                    {
-                                                                        self.config.theme = ThemeMode::Dark;
-                                                                        cfg_dirty = true;
-                                                                    }
-                                                                },
-                                                            );
-                                                        });
-                                                        ui.horizontal(|ui| {
-                                                            ui.label(
-                                                                RichText::new("K 线样式")
-                                                                    .size(12.0)
-                                                                    .color(palette.text_secondary),
-                                                            );
-                                                            ui.with_layout(
-                                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                                |ui| {
-                                                                    if pill_button(
-                                                                        ui,
-                                                                        "空心",
-                                                                        self.config.candle_style == CandleStyle::Hollow,
-                                                                        palette,
-                                                                    )
-                                                                    .clicked()
-                                                                    {
-                                                                        self.config.candle_style = CandleStyle::Hollow;
-                                                                        cfg_dirty = true;
-                                                                    }
-                                                                    if pill_button(
-                                                                        ui,
-                                                                        "实心",
-                                                                        self.config.candle_style == CandleStyle::Solid,
-                                                                        palette,
-                                                                    )
-                                                                    .clicked()
-                                                                    {
-                                                                        self.config.candle_style = CandleStyle::Solid;
-                                                                        cfg_dirty = true;
-                                                                    }
-                                                                },
-                                                            );
-                                                        });
-
-                                                        ui.add_space(10.0);
-                                                        ui.separator();
-                                                        ui.add_space(8.0);
-                                                        ui.label(
-                                                            RichText::new("坐标与画线")
-                                                                .size(12.5)
-                                                                .strong()
-                                                                .color(palette.text_primary),
-                                                        );
-                                                        ui.add_space(4.0);
-                                                        if ui
-                                                            .checkbox(
-                                                                &mut self.viewport.auto_fit_y,
-                                                                RichText::new("价格轴自动缩放 (Auto)")
-                                                                    .size(12.0)
-                                                                    .color(palette.text_primary),
-                                                            )
-                                                            .changed()
-                                                            && self.viewport.auto_fit_y
-                                                            && !self.candles.is_empty()
-                                                        {
-                                                            let mut tf = ChartTransform::new(
-                                                                Rect::from_min_size(
-                                                                    Pos2::ZERO,
-                                                                    Vec2::new(1000.0, 600.0),
-                                                                ),
-                                                                self.viewport,
-                                                            );
-                                                            tf.fit_y_to_candles(&self.candles);
-                                                            self.viewport = tf.viewport;
-                                                        }
-                                                        if ui
-                                                            .checkbox(
-                                                                &mut self.viewport.log_scale,
-                                                                RichText::new("对数坐标 (Log / 快捷键 L)")
-                                                                    .size(12.0)
-                                                                    .color(palette.text_primary),
-                                                            )
-                                                            .changed()
-                                                        {
-                                                            self.config.log_scale = self.viewport.log_scale;
-                                                            cfg_dirty = true;
-                                                        }
-                                                        if ui
-                                                            .checkbox(
-                                                                &mut self.config.magnet_enabled,
-                                                                RichText::new("OHLC 磁吸 (快捷键 M)")
-                                                                    .size(12.0)
-                                                                    .color(palette.text_primary),
-                                                            )
-                                                            .changed()
-                                                        {
-                                                            cfg_dirty = true;
-                                                        }
-                                                        ui.add_space(6.0);
-                                                        ui.horizontal(|ui| {
-                                                            ui.label(
-                                                                RichText::new("仓位盒默认单笔风险 (USDT)")
-                                                                    .size(12.0)
-                                                                    .color(palette.text_secondary),
-                                                            );
-                                                            ui.with_layout(
-                                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                                |ui| {
-                                                                    if ui
-                                                                        .add_sized(
-                                                                            Vec2::new(110.0, 24.0),
-                                                                            egui::DragValue::new(
-                                                                                &mut self.config.default_risk_usdt,
-                                                                            )
-                                                                            .speed(5.0)
-                                                                            .range(1.0..=1_000_000.0),
-                                                                        )
-                                                                        .changed()
-                                                                    {
-                                                                        cfg_dirty = true;
-                                                                    }
-                                                                },
-                                                            );
-                                                        });
-                                                    }
-                                                    SettingsTab::Network => {
-                                                        ui.label(
-                                                            RichText::new("HTTP 代理设置")
-                                                                .size(12.5)
-                                                                .strong()
-                                                                .color(palette.text_primary),
-                                                        );
-                                                        ui.add_space(4.0);
-                                                        Frame::none()
-                                                            .fill(palette.surface_bg)
-                                                            .stroke(Stroke::new(1.0_f32, palette.border))
-                                                            .rounding(Rounding::same(6.0))
-                                                            .inner_margin(Margin::same(10.0))
-                                                            .show(ui, |ui| {
-                                                                ui.set_width(ui.available_width());
-                                                                ui.add(
-                                                                    egui::Label::new(
-                                                                        RichText::new("同时作用于 REST 与 WebSocket 行情及交易连接。留空则直连（或自动读取系统 HTTPS_PROXY / HTTP_PROXY）。")
-                                                                            .size(11.5)
-                                                                            .color(palette.text_secondary),
-                                                                    )
-                                                                    .wrap(),
-                                                                );
-                                                            });
-                                                        ui.add_space(12.0);
-                                                        ui.label(
-                                                            RichText::new("代理地址")
-                                                                .size(11.5)
-                                                                .color(palette.text_secondary),
-                                                        );
-                                                        ui.add_space(2.0);
-                                                        match tv_pasteable_input_field(
-                                                            ui,
-                                                            "settings_proxy_input",
-                                                            &mut self.proxy_input,
-                                                            "http://127.0.0.1:7897",
-                                                            false,
-                                                            true,
-                                                            palette,
-                                                        ) {
-                                                            Some(true) => self.set_toast(true, "已粘贴代理地址".into()),
-                                                            Some(false) => self.set_toast(false, "剪贴板为空，请先复制后再粘贴".into()),
-                                                            None => {}
-                                                        }
-                                                        ui.add_space(14.0);
-                                                        ui.horizontal(|ui| {
-                                                            ui.spacing_mut().item_spacing.x = 8.0;
-                                                            if accent_button(ui, "应用并重连", 98.0, 30.0, palette)
-                                                                .clicked()
-                                                            {
-                                                                self.config.proxy_url =
-                                                                    self.proxy_input.trim().to_string();
-                                                                self.exit_ip_state = ExitIpState::Idle;
-                                                                self.exit_ip_rx = None;
-                                                                self.switch_feed(ctx, false);
-                                                                if let Some((k, s)) = load_credentials() {
-                                                                    self.trading.connect(
-                                                                        k,
-                                                                        s,
-                                                                        self.config.proxy_url.clone(),
-                                                                        ctx.clone(),
-                                                                    );
-                                                                }
-                                                                self.set_toast(true, "代理设置已应用并重新连接".into());
-                                                            }
-                                                            if ghost_button(ui, "清空直连", 86.0, 30.0, palette).clicked()
-                                                            {
-                                                                self.proxy_input.clear();
-                                                                self.config.proxy_url.clear();
-                                                                self.exit_ip_state = ExitIpState::Idle;
-                                                                self.exit_ip_rx = None;
-                                                                self.switch_feed(ctx, false);
-                                                                if let Some((k, s)) = load_credentials() {
-                                                                    self.trading.connect(
-                                                                        k,
-                                                                        s,
-                                                                        self.config.proxy_url.clone(),
-                                                                        ctx.clone(),
-                                                                    );
-                                                                }
-                                                                self.set_toast(true, "已清空代理并尝试直连".into());
-                                                            }
-                                                        });
-                                                        ui.add_space(14.0);
-                                                        self.render_exit_ip_box(ui, ctx, palette);
-                                                    }
-                                                    SettingsTab::Api => {
-                                                        self.render_exit_ip_box(ui, ctx, palette);
-                                                        ui.add_space(10.0);
-                                                        let (act, dirty) = render_api_settings_content(
-                                                            ui,
-                                                            &mut self.api_modal,
-                                                            &mut self.config,
-                                                            &self.trade_status,
-                                                            palette,
-                                                        );
-                                                        api_action = act;
-                                                        if dirty {
-                                                            cfg_dirty = true;
-                                                        }
-                                                    }
-                                                    SettingsTab::About => {
-                                                        self.render_about_settings(ui, ctx, palette);
-                                                    }
-                                                }
-                                            });
+                                        let (act, dirty) =
+                                            self.render_settings_tab_body(ui, ctx, palette);
+                                        if act.is_some() {
+                                            api_action = act;
+                                        }
+                                        cfg_dirty |= dirty;
                                     });
-                                });
-                        },
-                    );
-                });
+                            });
+                        });
+                } else {
+                    // Two-column body for landscape / desktop
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                        // Left sidebar
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(sidebar_w, body_h),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                Frame::none()
+                                    .inner_margin(Margin::symmetric(8.0, 10.0))
+                                    .show(ui, |ui| {
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 4.0;
+                                            let item_w = sidebar_w - 16.0;
+                                            for (tab, label) in [
+                                                (SettingsTab::Chart, "图表与外观"),
+                                                (SettingsTab::Network, "网络与代理"),
+                                                (SettingsTab::Api, "实盘 API 与风控"),
+                                                (SettingsTab::About, "关于与更新"),
+                                            ] {
+                                                let selected = self.settings_tab == tab;
+                                                let (rr, rresp) = ui.allocate_exact_size(
+                                                    Vec2::new(item_w, 34.0),
+                                                    Sense::click(),
+                                                );
+                                                if ui.is_rect_visible(rr) {
+                                                    let bg = if selected {
+                                                        palette.active_fill
+                                                    } else if rresp.hovered() {
+                                                        palette.hover_bg
+                                                    } else {
+                                                        Color32::TRANSPARENT
+                                                    };
+                                                    if bg != Color32::TRANSPARENT {
+                                                        ui.painter().rect_filled(
+                                                            rr,
+                                                            Rounding::same(7.0),
+                                                            bg,
+                                                        );
+                                                    }
+                                                    if selected {
+                                                        let bar = Rect::from_min_max(
+                                                            Pos2::new(rr.left(), rr.top() + 7.0),
+                                                            Pos2::new(
+                                                                rr.left() + 3.0,
+                                                                rr.bottom() - 7.0,
+                                                            ),
+                                                        );
+                                                        ui.painter().rect_filled(
+                                                            bar,
+                                                            Rounding::same(1.5),
+                                                            palette.accent,
+                                                        );
+                                                    }
+                                                    ui.painter().text(
+                                                        Pos2::new(rr.left() + 12.0, rr.center().y),
+                                                        egui::Align2::LEFT_CENTER,
+                                                        label,
+                                                        egui::FontId::proportional(12.5),
+                                                        if selected {
+                                                            palette.active_text
+                                                        } else if rresp.hovered() {
+                                                            palette.text_primary
+                                                        } else {
+                                                            palette.text_secondary
+                                                        },
+                                                    );
+                                                }
+                                                if rresp.hovered() {
+                                                    ctx.set_cursor_icon(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                }
+                                                if rresp.clicked() {
+                                                    self.settings_tab = tab;
+                                                }
+                                            }
+                                        });
+                                    });
+                            },
+                        );
+
+                        // Vertical divider
+                        let (vdiv, _) =
+                            ui.allocate_exact_size(Vec2::new(1.0, body_h), Sense::hover());
+                        ui.painter().rect_filled(vdiv, 0.0, palette.border);
+
+                        // Right content area
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(content_w, body_h),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                Frame::none()
+                                    .inner_margin(Margin::symmetric(20.0, 16.0))
+                                    .show(ui, |ui| {
+                                        let inner_w = content_w - 40.0;
+                                        ui.vertical(|ui| {
+                                            ui.set_width(inner_w);
+                                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                            egui::ScrollArea::vertical()
+                                                .id_salt("settings_content_scroll")
+                                                .max_height(body_h - 32.0)
+                                                .auto_shrink([false, false])
+                                                .show(ui, |ui| {
+                                                    ui.set_width(inner_w);
+                                                    let (act, dirty) = self
+                                                        .render_settings_tab_body(ui, ctx, palette);
+                                                    if act.is_some() {
+                                                        api_action = act;
+                                                    }
+                                                    cfg_dirty |= dirty;
+                                                });
+                                        });
+                                    });
+                            },
+                        );
+                    });
+                }
             });
 
         if cfg_dirty {
@@ -2167,6 +2162,276 @@ impl MyRustTvApp {
         if close {
             self.show_settings_modal = false;
         }
+    }
+
+    fn render_settings_tab_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: &ThemePalette,
+    ) -> (Option<ApiModalAction>, bool) {
+        let mut api_action = None;
+        let mut cfg_dirty = false;
+        match self.settings_tab {
+            SettingsTab::Chart => {
+                ui.label(
+                    RichText::new("外观与主题")
+                        .size(12.5)
+                        .strong()
+                        .color(palette.text_primary),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("界面主题")
+                            .size(12.0)
+                            .color(palette.text_secondary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if pill_button(ui, "白天", self.config.theme == ThemeMode::Light, palette)
+                            .clicked()
+                        {
+                            self.config.theme = ThemeMode::Light;
+                            cfg_dirty = true;
+                        }
+                        if pill_button(ui, "夜晚", self.config.theme == ThemeMode::Dark, palette)
+                            .clicked()
+                        {
+                            self.config.theme = ThemeMode::Dark;
+                            cfg_dirty = true;
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("K 线样式")
+                            .size(12.0)
+                            .color(palette.text_secondary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if pill_button(
+                            ui,
+                            "空心",
+                            self.config.candle_style == CandleStyle::Hollow,
+                            palette,
+                        )
+                        .clicked()
+                        {
+                            self.config.candle_style = CandleStyle::Hollow;
+                            cfg_dirty = true;
+                        }
+                        if pill_button(
+                            ui,
+                            "实心",
+                            self.config.candle_style == CandleStyle::Solid,
+                            palette,
+                        )
+                        .clicked()
+                        {
+                            self.config.candle_style = CandleStyle::Solid;
+                            cfg_dirty = true;
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("图表交易叠加")
+                        .size(12.5)
+                        .strong()
+                        .color(palette.text_primary),
+                );
+                ui.add_space(4.0);
+                if ui
+                    .checkbox(
+                        &mut self.config.show_chart_positions,
+                        RichText::new("图表显示持仓与强平线")
+                            .size(12.0)
+                            .color(palette.text_primary),
+                    )
+                    .changed()
+                {
+                    cfg_dirty = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut self.config.show_chart_orders,
+                        RichText::new("图表显示挂单与止盈止损线")
+                            .size(12.0)
+                            .color(palette.text_primary),
+                    )
+                    .changed()
+                {
+                    cfg_dirty = true;
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("坐标与画线")
+                        .size(12.5)
+                        .strong()
+                        .color(palette.text_primary),
+                );
+                ui.add_space(4.0);
+                if ui
+                    .checkbox(
+                        &mut self.viewport.auto_fit_y,
+                        RichText::new("价格轴自动缩放 (Auto)")
+                            .size(12.0)
+                            .color(palette.text_primary),
+                    )
+                    .changed()
+                    && self.viewport.auto_fit_y
+                    && !self.candles.is_empty()
+                {
+                    let mut tf = ChartTransform::new(
+                        Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0)),
+                        self.viewport,
+                    );
+                    tf.fit_y_to_candles(&self.candles);
+                    self.viewport = tf.viewport;
+                }
+                if ui
+                    .checkbox(
+                        &mut self.viewport.log_scale,
+                        RichText::new("对数坐标 (Log / 快捷键 L)")
+                            .size(12.0)
+                            .color(palette.text_primary),
+                    )
+                    .changed()
+                {
+                    self.config.log_scale = self.viewport.log_scale;
+                    cfg_dirty = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut self.config.magnet_enabled,
+                        RichText::new("OHLC 磁吸 (快捷键 M)")
+                            .size(12.0)
+                            .color(palette.text_primary),
+                    )
+                    .changed()
+                {
+                    cfg_dirty = true;
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("仓位盒默认单笔风险 (USDT)")
+                            .size(12.0)
+                            .color(palette.text_secondary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_sized(
+                                Vec2::new(110.0, 24.0),
+                                egui::DragValue::new(&mut self.config.default_risk_usdt)
+                                    .speed(5.0)
+                                    .range(1.0..=1_000_000.0),
+                            )
+                            .changed()
+                        {
+                            cfg_dirty = true;
+                        }
+                    });
+                });
+            }
+            SettingsTab::Network => {
+                ui.label(
+                    RichText::new("HTTP 代理设置")
+                        .size(12.5)
+                        .strong()
+                        .color(palette.text_primary),
+                );
+                ui.add_space(4.0);
+                Frame::none()
+                    .fill(palette.surface_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.border))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(Margin::same(10.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("同时作用于 REST 与 WebSocket 行情及交易连接。留空则直连（或自动读取系统 HTTPS_PROXY / HTTP_PROXY）。")
+                                    .size(11.5)
+                                    .color(palette.text_secondary),
+                            )
+                            .wrap(),
+                        );
+                    });
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new("代理地址")
+                        .size(11.5)
+                        .color(palette.text_secondary),
+                );
+                ui.add_space(2.0);
+                match tv_pasteable_input_field(
+                    ui,
+                    "settings_proxy_input",
+                    &mut self.proxy_input,
+                    "http://127.0.0.1:7897",
+                    false,
+                    true,
+                    palette,
+                ) {
+                    Some(true) => self.set_toast(true, "已粘贴代理地址".into()),
+                    Some(false) => self.set_toast(false, "剪贴板为空，请先复制后再粘贴".into()),
+                    None => {}
+                }
+                ui.add_space(14.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    if accent_button(ui, "应用并重连", 98.0, 32.0, palette).clicked() {
+                        self.config.proxy_url = self.proxy_input.trim().to_string();
+                        self.exit_ip_state = ExitIpState::Idle;
+                        self.exit_ip_rx = None;
+                        self.switch_feed(ctx, false);
+                        if let Some((k, s)) = load_credentials() {
+                            self.trading
+                                .connect(k, s, self.config.proxy_url.clone(), ctx.clone());
+                        }
+                        self.set_toast(true, "代理设置已应用并重新连接".into());
+                    }
+                    if ghost_button(ui, "清空直连", 86.0, 32.0, palette).clicked() {
+                        self.proxy_input.clear();
+                        self.config.proxy_url.clear();
+                        self.exit_ip_state = ExitIpState::Idle;
+                        self.exit_ip_rx = None;
+                        self.switch_feed(ctx, false);
+                        if let Some((k, s)) = load_credentials() {
+                            self.trading
+                                .connect(k, s, self.config.proxy_url.clone(), ctx.clone());
+                        }
+                        self.set_toast(true, "已清空代理并尝试直连".into());
+                    }
+                });
+                ui.add_space(14.0);
+                self.render_exit_ip_box(ui, ctx, palette);
+            }
+            SettingsTab::Api => {
+                self.render_exit_ip_box(ui, ctx, palette);
+                ui.add_space(10.0);
+                let (act, dirty) = render_api_settings_content(
+                    ui,
+                    &mut self.api_modal,
+                    &mut self.config,
+                    &self.trade_status,
+                    palette,
+                );
+                api_action = act;
+                cfg_dirty |= dirty;
+            }
+            SettingsTab::About => {
+                self.render_about_settings(ui, ctx, palette);
+            }
+        }
+        (api_action, cfg_dirty)
     }
 
     fn render_about_settings(
@@ -2330,6 +2595,9 @@ impl MyRustTvApp {
     }
 
     fn render_tool_rail(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
+        if is_portrait_viewport(ctx) && !self.show_portrait_tool_rail {
+            return;
+        }
         let rail_frame = Frame::none()
             .fill(palette.panel_bg)
             .inner_margin(Margin::symmetric(6.0, 8.0));
@@ -2491,11 +2759,73 @@ impl MyRustTvApp {
             });
     }
 
+    fn handle_ticket_action(&mut self, act: TicketAction, ctx: &egui::Context) {
+        match act {
+            TicketAction::Submit(req, ref_price) => {
+                self.dispatch_or_confirm(PendingTradeConfirm::Place { req, ref_price }, ctx);
+            }
+            TicketAction::SetLeverage(lev) => {
+                self.trading
+                    .set_leverage(self.config.symbol.clone(), lev, ctx.clone());
+            }
+            TicketAction::OpenApiModal => {
+                self.settings_tab = SettingsTab::Api;
+                self.show_settings_modal = true;
+            }
+        }
+    }
+
+    fn handle_drawer_action(&mut self, act: DrawerAction, ctx: &egui::Context) {
+        match act {
+            DrawerAction::JumpSymbol(sym) => {
+                if sym != self.config.symbol {
+                    self.config.symbol = sym.clone();
+                    self.symbol_input = sym;
+                    self.switch_feed(ctx, true);
+                }
+            }
+            DrawerAction::ClosePosition(pos) => {
+                self.dispatch_or_confirm(PendingTradeConfirm::Close(pos), ctx);
+            }
+            DrawerAction::EditTpSl(pos) => {
+                self.tp_sl_modal = Some(PositionTpSlModalState::from_position(
+                    pos,
+                    &self.open_orders,
+                ));
+            }
+            DrawerAction::CancelOrder(ord) => {
+                self.dispatch_or_confirm(PendingTradeConfirm::Cancel(ord), ctx);
+            }
+        }
+    }
+
     fn render_trade_panels(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
         if !self.show_trade_panels {
             return;
         }
         let last_price = self.candles.last().map(|c| c.close);
+        if is_portrait_viewport(ctx) {
+            if let Some(ev) = render_portrait_trade_sheet(
+                ctx,
+                &self.config.symbol,
+                last_price,
+                &self.balances,
+                &self.positions,
+                &self.open_orders,
+                self.hedge_mode,
+                &self.trade_status,
+                &mut self.ticket,
+                palette,
+            ) {
+                match ev {
+                    PortraitSheetEvent::Ticket(act) => self.handle_ticket_action(act, ctx),
+                    PortraitSheetEvent::Drawer(act) => self.handle_drawer_action(act, ctx),
+                    PortraitSheetEvent::CloseSheet => self.show_trade_panels = false,
+                }
+            }
+            return;
+        }
+
         if let Some(act) = render_order_ticket(
             ctx,
             &self.config.symbol,
@@ -2507,19 +2837,7 @@ impl MyRustTvApp {
             &mut self.ticket,
             palette,
         ) {
-            match act {
-                TicketAction::Submit(req, ref_price) => {
-                    self.dispatch_or_confirm(PendingTradeConfirm::Place { req, ref_price }, ctx);
-                }
-                TicketAction::SetLeverage(lev) => {
-                    self.trading
-                        .set_leverage(self.config.symbol.clone(), lev, ctx.clone());
-                }
-                TicketAction::OpenApiModal => {
-                    self.settings_tab = SettingsTab::Api;
-                    self.show_settings_modal = true;
-                }
-            }
+            self.handle_ticket_action(act, ctx);
         }
 
         if let Some(dact) = render_positions_orders_drawer(
@@ -2529,21 +2847,7 @@ impl MyRustTvApp {
             &mut self.ticket.drawer_tab,
             palette,
         ) {
-            match dact {
-                DrawerAction::JumpSymbol(sym) => {
-                    if sym != self.config.symbol {
-                        self.config.symbol = sym.clone();
-                        self.symbol_input = sym;
-                        self.switch_feed(ctx, true);
-                    }
-                }
-                DrawerAction::ClosePosition(pos) => {
-                    self.dispatch_or_confirm(PendingTradeConfirm::Close(pos), ctx);
-                }
-                DrawerAction::CancelOrder(ord) => {
-                    self.dispatch_or_confirm(PendingTradeConfirm::Cancel(ord), ctx);
-                }
-            }
+            self.handle_drawer_action(dact, ctx);
         }
     }
 
@@ -2553,19 +2857,25 @@ impl MyRustTvApp {
         };
         let rect = ui.max_rect();
         let bg = if *ok { palette.bull } else { palette.bear };
-        let galley = ui.painter().layout_no_wrap(
+        let max_w = (rect.width() - 48.0).max(160.0);
+        let galley = ui.painter().layout(
             msg.clone(),
             egui::FontId::proportional(12.0),
             Color32::WHITE,
+            max_w,
         );
+        let box_size = galley.size() + egui::Vec2::new(22.0, 14.0);
         let toast_rect = egui::Rect::from_min_size(
-            Pos2::new(rect.left() + 14.0, rect.bottom() - 62.0),
-            galley.size() + egui::Vec2::new(20.0, 12.0),
+            Pos2::new(
+                rect.left() + 14.0,
+                (rect.bottom() - box_size.y - 26.0).max(rect.top() + 8.0),
+            ),
+            box_size,
         );
         ui.painter()
-            .rect_filled(toast_rect, Rounding::same(6.0), bg);
+            .rect_filled(toast_rect, Rounding::same(10.0), bg);
         ui.painter().galley(
-            toast_rect.min + egui::Vec2::new(10.0, 6.0),
+            toast_rect.min + egui::Vec2::new(11.0, 7.0),
             galley,
             Color32::WHITE,
         );
@@ -2704,7 +3014,18 @@ impl eframe::App for MyRustTvApp {
 
                 let block_shortcuts = self.show_symbol_modal
                     || self.show_settings_modal
+                    || self.tp_sl_modal.is_some()
                     || self.pending_confirm.is_some();
+                let chart_positions: &[PositionInfo] = if self.config.show_chart_positions {
+                    &self.positions
+                } else {
+                    &[]
+                };
+                let chart_orders: &[OpenOrder] = if self.config.show_chart_orders {
+                    &self.open_orders
+                } else {
+                    &[]
+                };
                 let out = render_chart(
                     ui,
                     &self.config.symbol,
@@ -2722,8 +3043,8 @@ impl eframe::App for MyRustTvApp {
                     &self.status,
                     self.feed.server_time_offset_ms(),
                     block_shortcuts,
-                    &self.positions,
-                    &self.open_orders,
+                    chart_positions,
+                    chart_orders,
                     &mut self.drawings,
                     &mut self.chart_state,
                 );
@@ -2784,6 +3105,10 @@ impl eframe::App for MyRustTvApp {
 
         self.render_symbol_modal(ctx, &palette);
         self.render_settings_modal(ctx, &palette);
+
+        if let Some(tpsl_confirm) = render_tp_sl_modal(ctx, &mut self.tp_sl_modal, &palette) {
+            self.dispatch_or_confirm(tpsl_confirm, ctx);
+        }
 
         if let Some(confirmed) = render_confirm_modal(ctx, &mut self.pending_confirm, &palette) {
             self.execute_confirmed(confirmed, ctx);

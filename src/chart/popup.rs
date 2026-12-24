@@ -69,11 +69,11 @@ pub fn render_drawing_popup(
                             let (rect, resp) =
                                 ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
                             ui.painter()
-                                .rect_filled(rect.shrink(2.0), Rounding::same(3.0), c32);
+                                .rect_filled(rect.shrink(2.0), Rounding::same(5.0), c32);
                             if selected {
                                 ui.painter().rect_stroke(
                                     rect,
-                                    Rounding::same(4.0),
+                                    Rounding::same(6.0),
                                     Stroke::new(1.5_f32, palette.text_primary),
                                 );
                             }
@@ -238,7 +238,7 @@ pub fn render_drawing_popup(
                                     24,
                                 ))
                                 .stroke(Stroke::new(1.0_f32, palette.bear.linear_multiply(0.5)))
-                                .rounding(Rounding::same(4.0)),
+                                .rounding(Rounding::same(7.0)),
                         );
                         if del_resp.clicked() {
                             delete_now = true;
