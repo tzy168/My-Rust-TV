@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 #[cfg(target_os = "android")]
 use std::sync::Once;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
@@ -33,8 +33,9 @@ pub(crate) fn ensure_tls_provider() {
 pub(crate) const REST_BASE: &str = "https://fapi.binance.com";
 pub(crate) const WS_BASE: &str = "wss://fstream.binance.com/ws";
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
-const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+// K 线推送约 250ms 一次，心跳收紧以便在移动网络静默断流时尽快重连
+const WS_PING_INTERVAL: Duration = Duration::from_secs(5);
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Deserialize)]
 struct WsKlineEvent<'a> {
@@ -206,12 +207,13 @@ where
 
     let mut ping_iv = tokio::time::interval(WS_PING_INTERVAL);
     ping_iv.tick().await;
-    let mut last_rx = tokio::time::Instant::now();
+    // 用墙钟计时：Android 息屏休眠期间单调时钟不前进，回到前台后需立刻判定连接已失效
+    let mut last_rx = SystemTime::now();
 
     loop {
         tokio::select! {
             _ = ping_iv.tick() => {
-                if last_rx.elapsed() >= WS_IDLE_TIMEOUT {
+                if last_rx.elapsed().is_ok_and(|d| d >= WS_IDLE_TIMEOUT) {
                     return Err("WebSocket 心跳超时".to_string());
                 }
                 if let Err(e) = ws.send(Message::Ping(Vec::new())).await {
@@ -221,14 +223,14 @@ where
             msg = ws.next() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
-                        last_rx = tokio::time::Instant::now();
+                        last_rx = SystemTime::now();
                         if let Some(candle) = parse_ws_kline(&text) {
                             let _ = tx.send(MarketEvent::CandleUpdate { request_id, candle });
                             ctx.request_repaint();
                         }
                     }
                     Some(Ok(Message::Pong(_) | Message::Ping(_))) => {
-                        last_rx = tokio::time::Instant::now();
+                        last_rx = SystemTime::now();
                     }
                     Some(Ok(Message::Close(_))) => return Err("WebSocket 连接已关闭".to_string()),
                     Some(Err(e)) => return Err(format!("WebSocket 读取错误: {e}")),
