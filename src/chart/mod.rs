@@ -6,7 +6,7 @@ mod render;
 
 pub use ema::{EmaConfig, EmaLine, MAX_EMA_LINES};
 pub use fvg::{FvgConfig, FvgMitigationMode, FvgThresholdMode};
-pub use price_action::{PaRiskReward, PaSensitivity, PriceActionConfig};
+pub use price_action::{PaSensitivity, PriceActionConfig};
 
 use crate::drawing::{
     snap_to_ohlc, Anchor, Drawing, DrawingKind, DrawingStore, DrawingStyle, HitPart, ToolKind,

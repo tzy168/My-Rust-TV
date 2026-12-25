@@ -430,7 +430,6 @@ pub fn draw_single_drawing(
                         0.0,
                         Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 44),
                     );
-                    plot_painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, col));
                 }
             }
             if let Some((ea, eb)) = clip_segment_to_rect(

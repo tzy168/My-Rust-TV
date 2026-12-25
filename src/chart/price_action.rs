@@ -19,32 +19,9 @@ const MAX_GAP_BAR_SIGNALS: usize = 12;
 const MAX_GAP_LINE_AGE: usize = 30;
 const MAX_ACTIVE_PLAN_AGE: usize = 35;
 const MAX_CLOSED_PLAN_AGE: usize = 12;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum PaRiskReward {
-    #[default]
-    R1_5,
-    R2,
-    R3,
-}
-
-impl PaRiskReward {
-    pub fn ratio(self) -> f64 {
-        match self {
-            Self::R1_5 => 1.5,
-            Self::R2 => 2.0,
-            Self::R3 => 3.0,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::R1_5 => "1.5R",
-            Self::R2 => "2R",
-            Self::R3 => "3R",
-        }
-    }
-}
+const MIN_DYNAMIC_RR: f64 = 1.2;
+const MAX_DYNAMIC_RR: f64 = 4.0;
+const MAX_RECENT_SWINGS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PaSensitivity {
@@ -110,6 +87,30 @@ impl PaSensitivity {
             Self::Strict => 0.60,
         }
     }
+
+    fn plan_close_pos_min(self) -> f64 {
+        match self {
+            Self::Relaxed => 0.48,
+            Self::Standard => 0.55,
+            Self::Strict => 0.62,
+        }
+    }
+
+    fn plan_max_bar_atr(self) -> f64 {
+        match self {
+            Self::Relaxed => 3.4,
+            Self::Standard => 2.8,
+            Self::Strict => 2.3,
+        }
+    }
+
+    fn plan_max_risk_atr(self) -> f64 {
+        match self {
+            Self::Relaxed => 4.5,
+            Self::Standard => 3.6,
+            Self::Strict => 3.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,7 +124,6 @@ pub struct PriceActionConfig {
     pub show_active_bo: bool,
     pub show_gap_bar: bool,
     pub show_trade_plan: bool,
-    pub risk_reward: PaRiskReward,
     pub sensitivity: PaSensitivity,
     pub max_hl_signals: usize,
     pub max_bo_bp: usize,
@@ -140,7 +140,6 @@ impl Default for PriceActionConfig {
             show_active_bo: true,
             show_gap_bar: true,
             show_trade_plan: true,
-            risk_reward: PaRiskReward::R1_5,
             sensitivity: PaSensitivity::Standard,
             max_hl_signals: 16,
             max_bo_bp: 6,
@@ -233,12 +232,15 @@ pub enum TradePlanStatus {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PaTradePlan {
     pub label: &'static str,
+    pub target_reason: &'static str,
     pub is_long: bool,
     pub signal_time: i64,
     pub end_time: i64,
     pub entry: f64,
     pub stop: f64,
     pub target: f64,
+    pub rr_ratio: f64,
+    pub quality: u8,
     pub status: TradePlanStatus,
 }
 
@@ -335,6 +337,254 @@ struct PlanCandidate {
     is_long: bool,
     entry: f64,
     stop: f64,
+    pb_extreme: f64,
+    ref_extreme: Option<f64>,
+    bo_level: Option<f64>,
+    is_gap_bar: bool,
+    is_breakout_pb: bool,
+    quality: u8,
+    opposing_swings: [f64; 4],
+    opposing_len: usize,
+}
+
+fn push_recent_swing(list: &mut Vec<f64>, price: f64) {
+    list.push(price);
+    if list.len() > MAX_RECENT_SWINGS {
+        list.remove(0);
+    }
+}
+
+fn capture_opposing_swings(swings: &[f64], entry: f64, is_long: bool) -> ([f64; 4], usize) {
+    let mut out = [0.0_f64; 4];
+    let mut len = 0usize;
+    for &p in swings {
+        let ahead = if is_long { p > entry } else { p < entry };
+        if !ahead {
+            continue;
+        }
+        // 插入排序：保留距离 entry 最近的最多 4 个因果结构位
+        let dist = (p - entry).abs();
+        let pos = (0..len)
+            .find(|&k| dist < (out[k] - entry).abs())
+            .unwrap_or(len);
+        if pos < 4 {
+            let end = len.min(3);
+            for k in (pos + 1..=end).rev() {
+                out[k] = out[k - 1];
+            }
+            out[pos] = p;
+            if len < 4 {
+                len += 1;
+            }
+        }
+    }
+    (out, len)
+}
+
+fn is_plan_signal_bar_ok(c: Candle, is_long: bool, atr: f64, sens: PaSensitivity) -> bool {
+    let range = (c.high - c.low).max(1e-12);
+    if range > atr * sens.plan_max_bar_atr() {
+        return false;
+    }
+    let (same_dir, close_pos) = if is_long {
+        (c.close > c.open, (c.close - c.low) / range)
+    } else {
+        (c.close < c.open, (c.high - c.close) / range)
+    };
+    let strong_body = same_dir && close_pos >= sens.plan_close_pos_min();
+    let pin_rejection = close_pos >= 0.62 && range >= 0.35 * atr;
+    strong_body || pin_rejection
+}
+
+fn compute_dynamic_target(cand: &PlanCandidate) -> Option<(f64, f64, &'static str)> {
+    let risk = (cand.entry - cand.stop).abs();
+    if risk <= 1e-9 {
+        return None;
+    }
+    let dir = if cand.is_long { 1.0 } else { -1.0 };
+    let rr_of = |price: f64| -> Option<f64> {
+        let dist = (price - cand.entry) * dir;
+        (dist > 1e-9).then_some(dist / risk)
+    };
+    let cap_target = |price: f64, raw_rr: f64, reason: &'static str| -> (f64, f64, &'static str) {
+        if raw_rr > MAX_DYNAMIC_RR {
+            (
+                cand.entry + dir * risk * MAX_DYNAMIC_RR,
+                MAX_DYNAMIC_RR,
+                reason,
+            )
+        } else {
+            (price, raw_rr, reason)
+        }
+    };
+    let extreme_reason = if cand.is_long { "前高" } else { "前低" };
+    let swing_reason = if cand.is_long { "前阻" } else { "前撑" };
+
+    // 在合法盈亏比区间 [MIN_DYNAMIC_RR, MAX_DYNAMIC_RR] 内查找最近的历史阻力/支撑位
+    let nearest_valid_swing = cand.opposing_swings[..cand.opposing_len]
+        .iter()
+        .copied()
+        .find_map(|p| {
+            let rr = rr_of(p)?;
+            (MIN_DYNAMIC_RR..=MAX_DYNAMIC_RR)
+                .contains(&rr)
+                .then_some((p, rr, swing_reason))
+        });
+
+    // 等距测算目标（Measured Move）：回调/突破腿一倍延伸
+    let mm_pb = cand.ref_extreme.map(|ext| {
+        let leg = (ext - cand.pb_extreme).abs();
+        ext + dir * leg
+    });
+    let mm_bo = cand.ref_extreme.zip(cand.bo_level).map(|(ext, lvl)| {
+        let leg = (ext - lvl).abs();
+        ext + dir * leg
+    });
+
+    if cand.is_gap_bar {
+        // 20GB 核心交易逻辑：优先重新测试前高/前低
+        if let Some((ext, rr)) = cand.ref_extreme.and_then(|ext| {
+            rr_of(ext)
+                .filter(|&r| r >= MIN_DYNAMIC_RR)
+                .map(|r| (ext, r))
+        }) {
+            if rr > MAX_DYNAMIC_RR {
+                return nearest_valid_swing.or_else(|| Some(cap_target(ext, rr, extreme_reason)));
+            }
+            return Some(cap_target(ext, rr, extreme_reason));
+        }
+        if let Some(sw) = nearest_valid_swing {
+            return Some(sw);
+        }
+        return mm_pb
+            .and_then(|mm| rr_of(mm).filter(|&r| r >= MIN_DYNAMIC_RR).map(|r| (mm, r)))
+            .map(|(mm, rr)| cap_target(mm, rr, "等距"));
+    }
+
+    if cand.is_breakout_pb {
+        // 突破回调（BP）：优先尊重前方近距阻力/支撑，否则取突破/回踩等距测算目标
+        let best_mm = mm_pb
+            .and_then(|p| rr_of(p).filter(|&r| r >= MIN_DYNAMIC_RR).map(|r| (p, r)))
+            .or_else(|| {
+                mm_bo.and_then(|p| rr_of(p).filter(|&r| r >= MIN_DYNAMIC_RR).map(|r| (p, r)))
+            });
+        if let Some((sw_p, sw_rr, sw_reason)) = nearest_valid_swing
+            .filter(|&(_, sw_rr, _)| best_mm.is_none_or(|(_, mm_rr)| sw_rr <= mm_rr))
+        {
+            return Some((sw_p, sw_rr, sw_reason));
+        }
+        if let Some((mm_p, mm_rr)) = best_mm {
+            return Some(cap_target(mm_p, mm_rr, "等距"));
+        }
+        return cand
+            .ref_extreme
+            .and_then(|ext| {
+                rr_of(ext)
+                    .filter(|&r| r >= MIN_DYNAMIC_RR)
+                    .map(|r| (ext, r))
+            })
+            .map(|(ext, rr)| cap_target(ext, rr, extreme_reason));
+    }
+
+    // H2 / H2·E / L2 / L2·E：优先前波段极值，若已贴近则切换前阻/前撑或回调等距目标
+    if let Some((ext, rr)) = cand.ref_extreme.and_then(|ext| {
+        rr_of(ext)
+            .filter(|&r| r >= MIN_DYNAMIC_RR)
+            .map(|r| (ext, r))
+    }) {
+        if let Some((sw_p, sw_rr, sw_reason)) =
+            nearest_valid_swing.filter(|&(_, sw_rr, _)| sw_rr < rr)
+        {
+            return Some((sw_p, sw_rr, sw_reason));
+        }
+        return Some(cap_target(ext, rr, extreme_reason));
+    }
+    if let Some(sw) = nearest_valid_swing {
+        return Some(sw);
+    }
+    mm_pb
+        .and_then(|mm| rr_of(mm).filter(|&r| r >= MIN_DYNAMIC_RR).map(|r| (mm, r)))
+        .map(|(mm, rr)| cap_target(mm, rr, "等距"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_update_candidate(
+    latest: &mut Option<PlanCandidate>,
+    idx: usize,
+    c: Candle,
+    label: &'static str,
+    is_long: bool,
+    entry: f64,
+    stop: f64,
+    pb_extreme: f64,
+    ref_extreme: Option<f64>,
+    bo_level: Option<f64>,
+    is_gap_bar: bool,
+    is_breakout_pb: bool,
+    quality: u8,
+    atr: f64,
+    sens: PaSensitivity,
+    swings: &[f64],
+) {
+    let risk = (entry - stop).abs();
+    if risk <= 1e-9 || risk > atr * sens.plan_max_risk_atr() {
+        return;
+    }
+    if !is_plan_signal_bar_ok(c, is_long, atr, sens) {
+        return;
+    }
+
+    let (opposing_swings, opposing_len) = capture_opposing_swings(swings, entry, is_long);
+    let mut cand = PlanCandidate {
+        idx,
+        label,
+        is_long,
+        entry,
+        stop,
+        pb_extreme,
+        ref_extreme,
+        bo_level,
+        is_gap_bar,
+        is_breakout_pb,
+        quality,
+        opposing_swings,
+        opposing_len,
+    };
+
+    // 同根 K 线同方向共振合并：升级为高置信标签并保留更优结构止损
+    if let Some(prev) = (*latest).filter(|p| p.idx == idx && p.is_long == is_long) {
+        cand.label = if is_gap_bar {
+            match prev.label {
+                "H2" | "H2·E" => "20GB+H2",
+                "L2" | "L2·E" => "20GB+L2",
+                "BP" => "20GB+BP",
+                _ => "20GB+共振",
+            }
+        } else if is_breakout_pb {
+            match prev.label {
+                "H2" | "H2·E" => "H2+BP",
+                "L2" | "L2·E" => "L2+BP",
+                _ => "BP+共振",
+            }
+        } else {
+            prev.label
+        };
+        cand.quality = 3;
+        cand.is_gap_bar |= prev.is_gap_bar;
+        cand.is_breakout_pb |= prev.is_breakout_pb;
+        cand.bo_level = cand.bo_level.or(prev.bo_level);
+        // 同向共振时取更紧但不少于 0.25*ATR 缓冲的止损位
+        let tighter_stop = if is_long {
+            cand.stop.max(prev.stop).min(entry - 0.25 * atr)
+        } else {
+            cand.stop.min(prev.stop).max(entry + 0.25 * atr)
+        };
+        cand.stop = tighter_stop;
+    }
+
+    if compute_dynamic_target(&cand).is_some() {
+        *latest = Some(cand);
+    }
 }
 
 #[derive(Default)]
@@ -373,18 +623,6 @@ struct PendingGapBar {
     touch_anchor: f64,
     pb_extreme: f64,
     wrong_side_closes: u8,
-}
-
-fn merge_gap_plan_label(prev: Option<PlanCandidate>, idx: usize, is_long: bool) -> &'static str {
-    match prev {
-        Some(p) if p.idx == idx && p.is_long == is_long => match p.label {
-            "H2" | "H2·E" => "20GB+H2",
-            "L2" | "L2·E" => "20GB+L2",
-            "BP" => "20GB+BP",
-            _ => "20GB+共振",
-        },
-        _ => "20GB",
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -719,6 +957,8 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
     let mut bear_pb = PullbackTracker::default();
     let mut last_swing_high: Option<SwingPoint> = None;
     let mut last_swing_low: Option<SwingPoint> = None;
+    let mut recent_swing_highs: Vec<f64> = Vec::with_capacity(MAX_RECENT_SWINGS);
+    let mut recent_swing_lows: Vec<f64> = Vec::with_capacity(MAX_RECENT_SWINGS);
     let mut active_bull_bo: Option<ActiveBreakout> = None;
     let mut active_bear_bo: Option<ActiveBreakout> = None;
     let mut bull_gap_streak = GapStreakTracker::default();
@@ -754,6 +994,7 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                     price: pc.high,
                     consumed: false,
                 });
+                push_recent_swing(&mut recent_swing_highs, pc.high);
             }
             let is_sl = (p - SWING_LEFT..p).all(|k| pc.low < candles[k].low)
                 && (p + 1..=i).all(|k| pc.low <= candles[k].low);
@@ -764,6 +1005,7 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                     price: pc.low,
                     consumed: false,
                 });
+                push_recent_swing(&mut recent_swing_lows, pc.low);
             }
         }
 
@@ -843,13 +1085,24 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                                     let entry = c.close;
                                     let stop =
                                         (bull_pb.pb_extreme - 0.15 * atr).min(entry - 0.25 * atr);
-                                    latest_candidate = Some(PlanCandidate {
-                                        idx: i,
-                                        label: if near_ema { "H2·E" } else { "H2" },
-                                        is_long: true,
+                                    try_update_candidate(
+                                        &mut latest_candidate,
+                                        i,
+                                        c,
+                                        if near_ema { "H2·E" } else { "H2" },
+                                        true,
                                         entry,
                                         stop,
-                                    });
+                                        bull_pb.pb_extreme,
+                                        Some(bull_pb.leg_extreme),
+                                        None,
+                                        false,
+                                        false,
+                                        if near_ema { 2 } else { 1 },
+                                        atr,
+                                        sens,
+                                        &recent_swing_highs,
+                                    );
                                 }
                                 bull_pb.reset_pullback();
                             }
@@ -929,13 +1182,24 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                                     let entry = c.close;
                                     let stop =
                                         (bear_pb.pb_extreme + 0.15 * atr).max(entry + 0.25 * atr);
-                                    latest_candidate = Some(PlanCandidate {
-                                        idx: i,
-                                        label: if near_ema { "L2·E" } else { "L2" },
-                                        is_long: false,
+                                    try_update_candidate(
+                                        &mut latest_candidate,
+                                        i,
+                                        c,
+                                        if near_ema { "L2·E" } else { "L2" },
+                                        false,
                                         entry,
                                         stop,
-                                    });
+                                        bear_pb.pb_extreme,
+                                        Some(bear_pb.leg_extreme),
+                                        None,
+                                        false,
+                                        false,
+                                        if near_ema { 2 } else { 1 },
+                                        atr,
+                                        sens,
+                                        &recent_swing_lows,
+                                    );
                                 }
                                 bear_pb.reset_pullback();
                             }
@@ -1001,17 +1265,24 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                         let entry = c.close;
                         let stop =
                             (bo.pb_extreme.min(bo.level) - 0.15 * atr).min(entry - 0.25 * atr);
-                        let label = match latest_candidate {
-                            Some(prev_c) if prev_c.idx == i && prev_c.is_long => "H2+BP",
-                            _ => "BP",
-                        };
-                        latest_candidate = Some(PlanCandidate {
-                            idx: i,
-                            label,
-                            is_long: true,
+                        try_update_candidate(
+                            &mut latest_candidate,
+                            i,
+                            c,
+                            "BP",
+                            true,
                             entry,
                             stop,
-                        });
+                            bo.pb_extreme,
+                            Some(bo.bo_extreme),
+                            Some(bo.level),
+                            false,
+                            true,
+                            2,
+                            atr,
+                            sens,
+                            &recent_swing_highs,
+                        );
                         active_bull_bo = None;
                     } else {
                         active_bull_bo = Some(bo);
@@ -1057,17 +1328,24 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                         let entry = c.close;
                         let stop =
                             (bo.pb_extreme.max(bo.level) + 0.15 * atr).max(entry + 0.25 * atr);
-                        let label = match latest_candidate {
-                            Some(prev_c) if prev_c.idx == i && !prev_c.is_long => "L2+BP",
-                            _ => "BP",
-                        };
-                        latest_candidate = Some(PlanCandidate {
-                            idx: i,
-                            label,
-                            is_long: false,
+                        try_update_candidate(
+                            &mut latest_candidate,
+                            i,
+                            c,
+                            "BP",
+                            false,
                             entry,
                             stop,
-                        });
+                            bo.pb_extreme,
+                            Some(bo.bo_extreme),
+                            Some(bo.level),
+                            false,
+                            true,
+                            2,
+                            atr,
+                            sens,
+                            &recent_swing_lows,
+                        );
                         active_bear_bo = None;
                     } else {
                         active_bear_bo = Some(bo);
@@ -1153,14 +1431,24 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                     raw_gap_bars.push((i, sig));
                     let entry = c.close;
                     let stop = (pb_extreme - 0.15 * atr).min(entry - 0.25 * atr);
-                    let label = merge_gap_plan_label(latest_candidate, i, true);
-                    latest_candidate = Some(PlanCandidate {
-                        idx: i,
-                        label,
-                        is_long: true,
+                    try_update_candidate(
+                        &mut latest_candidate,
+                        i,
+                        c,
+                        "20GB",
+                        true,
                         entry,
                         stop,
-                    });
+                        pb_extreme,
+                        Some(sig.prior_extreme),
+                        None,
+                        true,
+                        false,
+                        2,
+                        atr,
+                        sens,
+                        &recent_swing_highs,
+                    );
                 }
                 if let Some((sig, pb_extreme)) = step_gap_bar_side(
                     false,
@@ -1176,14 +1464,24 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                     raw_gap_bars.push((i, sig));
                     let entry = c.close;
                     let stop = (pb_extreme + 0.15 * atr).max(entry + 0.25 * atr);
-                    let label = merge_gap_plan_label(latest_candidate, i, false);
-                    latest_candidate = Some(PlanCandidate {
-                        idx: i,
-                        label,
-                        is_long: false,
+                    try_update_candidate(
+                        &mut latest_candidate,
+                        i,
+                        c,
+                        "20GB",
+                        false,
                         entry,
                         stop,
-                    });
+                        pb_extreme,
+                        Some(sig.prior_extreme),
+                        None,
+                        true,
+                        false,
+                        2,
+                        atr,
+                        sens,
+                        &recent_swing_lows,
+                    );
                 }
             }
         }
@@ -1276,17 +1574,10 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
         raw_breakouts.drain(..drop_n);
     }
 
-    // 评估最新主信号的交易参考计划（入场 / 止损 / 目标）
+    // 评估最新优质信号的动态结构交易计划（自动计算目标位与盈亏比）
     if config.show_trade_plan {
         if let Some(cand) = latest_candidate {
-            let rr = config.risk_reward.ratio();
-            let risk = (cand.entry - cand.stop).abs();
-            if risk > 1e-9 {
-                let target = if cand.is_long {
-                    cand.entry + risk * rr
-                } else {
-                    cand.entry - risk * rr
-                };
+            if let Some((target, rr_ratio, target_reason)) = compute_dynamic_target(&cand) {
                 let mut status = TradePlanStatus::Active;
                 let mut end_idx = candles.len() - 1;
                 for (k, bar) in candles.iter().enumerate().skip(cand.idx + 1) {
@@ -1323,12 +1614,15 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                 if keep {
                     analysis.latest_plan = Some(PaTradePlan {
                         label: cand.label,
+                        target_reason,
                         is_long: cand.is_long,
                         signal_time: candles[cand.idx].open_time,
                         end_time: candles[end_idx].open_time,
                         entry: cand.entry,
                         stop: cand.stop,
                         target,
+                        rr_ratio,
+                        quality: cand.quality,
                         status,
                     });
                 }
@@ -1381,7 +1675,6 @@ fn draw_trade_plan_overlay(
     transform: &ChartTransform,
     interval_ms: i64,
     plan: &PaTradePlan,
-    rr: PaRiskReward,
     is_dark: bool,
     palette: &ThemePalette,
 ) {
@@ -1407,10 +1700,17 @@ fn draw_trade_plan_overlay(
     let y_target = transform.price_to_y(plan.target);
 
     let (tp_alpha, sl_alpha, line_alpha) = if plan.status == TradePlanStatus::Active {
-        if is_dark {
-            (24u8, 22u8, 200u8)
+        let bonus = if plan.quality >= 3 {
+            6u8
+        } else if plan.quality == 2 {
+            2u8
         } else {
-            (20u8, 18u8, 210u8)
+            0u8
+        };
+        if is_dark {
+            (24u8 + bonus, 22u8, 200u8 + bonus * 2)
+        } else {
+            (20u8 + bonus, 18u8, 210u8 + bonus * 2)
         }
     } else if is_dark {
         (13u8, 12u8, 130u8)
@@ -1498,10 +1798,11 @@ fn draw_trade_plan_overlay(
 
     // 价位标签（右对齐贴框内侧，避免在小屏或靠右时被裁剪）
     let dir_txt = if plan.is_long { "做多" } else { "做空" };
+    let quality_suffix = if plan.quality >= 3 { " [强]" } else { "" };
     let tp_prefix = if plan.status == TradePlanStatus::TargetHit {
-        "已止盈".to_string()
+        format!("已止盈 {:.1}R", plan.rr_ratio)
     } else {
-        format!("TP {}", rr.label())
+        format!("TP {} {:.1}R", plan.target_reason, plan.rr_ratio)
     };
     let sl_prefix = if plan.status == TradePlanStatus::Stopped {
         "已止损"
@@ -1515,7 +1816,12 @@ fn draw_trade_plan_overlay(
         painter,
         tag_x,
         y_entry,
-        &format!("{dir_txt} {} · {}", plan.label, format_price(plan.entry)),
+        &format!(
+            "{dir_txt} {}{} · {}",
+            plan.label,
+            quality_suffix,
+            format_price(plan.entry)
+        ),
         entry_col,
         plot_rect,
     );
@@ -1684,7 +1990,6 @@ pub fn draw_price_action(
                 transform,
                 interval_ms,
                 plan,
-                config.risk_reward,
                 is_dark,
                 palette,
             );
@@ -2165,7 +2470,6 @@ mod tests {
             enabled: true,
             ema_filter: true,
             show_trade_plan: true,
-            risk_reward: PaRiskReward::R1_5,
             show_bo_bp: false,
             ..Default::default()
         };
@@ -2176,8 +2480,15 @@ mod tests {
         assert_eq!(plan.status, TradePlanStatus::Active);
         assert!((plan.entry - 130.7).abs() < 1e-9);
         assert!(plan.stop < 128.2);
-        let expected_tp = plan.entry + (plan.entry - plan.stop) * 1.5;
-        assert!((plan.target - expected_tp).abs() < 1e-9);
+        let risk = plan.entry - plan.stop;
+        let expected_rr = (plan.target - plan.entry) / risk;
+        assert!((plan.rr_ratio - expected_rr).abs() < 1e-9);
+        assert!(
+            (MIN_DYNAMIC_RR..=MAX_DYNAMIC_RR).contains(&plan.rr_ratio),
+            "expected dynamic R:R in [{MIN_DYNAMIC_RR}, {MAX_DYNAMIC_RR}], got {}",
+            plan.rr_ratio
+        );
+        assert_eq!(plan.target_reason, "等距");
 
         // 追加一根直接突破目标价的阳线 -> 状态应变为 TargetHit
         candles.push(c(31, 130.7, plan.target + 1.0, 130.5, plan.target + 0.5));
@@ -2185,6 +2496,103 @@ mod tests {
         let hit_plan = out_hit.latest_plan.expect("expected closed trade plan");
         assert_eq!(hit_plan.status, TradePlanStatus::TargetHit);
         assert_eq!(hit_plan.end_time, candles[31].open_time);
+    }
+
+    #[test]
+    fn test_dynamic_rr_rejects_weak_signal_and_targets_prior_extreme_for_20gb() {
+        // 1. 构造强趋势 20GB 多头回踩确认：目标应自动锚定前高且动态盈亏比 > 1.5R
+        let mut candles: Vec<Candle> = (0..42)
+            .map(|i| {
+                let base = 100.0 + i as f64 * 1.5;
+                c(i, base, base + 1.6, base - 0.2, base + 1.3)
+            })
+            .collect();
+        let prior_high = candles[41].high;
+        let ema_prev = *compute_ema(&candles, EMA_PERIOD).last().unwrap();
+        candles.push(c(
+            42,
+            prior_high - 1.0,
+            prior_high - 0.8,
+            ema_prev - 0.2,
+            ema_prev + 0.4,
+        ));
+        let ev42 = *compute_ema(&candles, EMA_PERIOD).last().unwrap();
+        candles.push(c(43, ev42 + 0.4, ev42 + 4.0, ev42 + 0.1, ev42 + 3.8));
+
+        let cfg = PriceActionConfig {
+            enabled: true,
+            show_h1_l1: false,
+            show_h2_l2: false,
+            show_bo_bp: false,
+            show_gap_bar: true,
+            show_trade_plan: true,
+            ..Default::default()
+        };
+        let out = detect_price_action(&candles, &cfg);
+        let plan = out.latest_plan.expect("expected dynamic 20GB plan");
+        assert_eq!(plan.target_reason, "前高");
+        assert!((plan.target - prior_high).abs() < 1e-9);
+        assert!(
+            plan.rr_ratio >= 1.5 && plan.rr_ratio <= MAX_DYNAMIC_RR,
+            "got dynamic rr {}",
+            plan.rr_ratio
+        );
+        assert!(plan.quality >= 2);
+
+        // 2. 超大异常信号 K 线应被推荐计划过滤，避免追高承担过大风险
+        let giant = c(1, 100.5, 112.0, 100.0, 111.5);
+        assert!(!is_plan_signal_bar_ok(
+            giant,
+            true,
+            1.5,
+            PaSensitivity::Standard
+        ));
+    }
+
+    #[test]
+    fn test_dynamic_rr_caps_extreme_targets_and_rejects_low_rr() {
+        let mut latest = None;
+        let good_bar = c(10, 100.0, 102.0, 99.8, 101.8);
+        // 极远前高 -> 自动封顶 MAX_DYNAMIC_RR
+        try_update_candidate(
+            &mut latest,
+            10,
+            good_bar,
+            "20GB",
+            true,
+            101.8,
+            99.5,
+            99.8,
+            Some(130.0),
+            None,
+            true,
+            false,
+            2,
+            2.0,
+            PaSensitivity::Standard,
+            &[],
+        );
+        let (_, rr, reason) = compute_dynamic_target(&latest.unwrap()).expect("should cap target");
+        assert!((rr - MAX_DYNAMIC_RR).abs() < 1e-9);
+        assert_eq!(reason, "前高");
+
+        // 无足够盈亏比空间（前高贴近且等距仍不足 1.2R）-> 过滤不推荐
+        let cand_low = PlanCandidate {
+            idx: 10,
+            label: "H2",
+            is_long: true,
+            entry: 101.8,
+            stop: 99.0,
+            pb_extreme: 100.0,
+            ref_extreme: Some(102.2),
+            bo_level: None,
+            is_gap_bar: false,
+            is_breakout_pb: false,
+            quality: 1,
+            opposing_swings: [0.0; 4],
+            opposing_len: 0,
+        };
+        assert!(compute_dynamic_target(&cand_low).is_none());
     }
 
     #[test]
