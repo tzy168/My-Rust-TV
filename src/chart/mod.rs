@@ -12,7 +12,7 @@ use crate::drawing::{
     snap_to_ohlc, Anchor, Drawing, DrawingKind, DrawingStore, DrawingStyle, HitPart, ToolKind,
 };
 use crate::model::{find_nearest_candle, format_price, Candle, ConnectionStatus, Timeframe};
-use crate::theme::{CandleStyle, ThemePalette};
+use crate::theme::{contrast_fg, CandleColorScheme, CandleStyle, ThemePalette};
 use crate::trading::{OpenOrder, PositionInfo};
 use crate::transform::{ChartTransform, Viewport};
 use chrono::Local;
@@ -33,11 +33,22 @@ const PRICE_AXIS_W: f32 = 78.0;
 const TIME_AXIS_H: f32 = 26.0;
 const TOUCH_LIFT_Y: f32 = 28.0;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlacingMode {
+    /// 首次按下（拖放则松手结束，轻点则进入等待第二点）
+    InitialPress,
+    /// 轻点起点后，移动鼠标实时预览，等待第二次点击
+    AwaitSecondClick,
+    /// 第二次点击按下，等待松开结束
+    SecondPress,
+}
+
 #[derive(Debug, Clone)]
 struct PlacingState {
     tool: ToolKind,
     start: Anchor,
-    drag_started: bool,
+    press_screen: Pos2,
+    mode: PlacingMode,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +88,8 @@ pub struct ChartInteractionState {
     dragging_order: Option<(OpenOrder, f64)>,
     measure: Option<(Anchor, Anchor)>,
     measuring_active: bool,
+    measure_awaiting_second: bool,
+    measure_press_pos: Option<Pos2>,
     horizontal_lock: bool,
     touch_mode: bool,
     pa_cache: PriceActionCache,
@@ -91,11 +104,15 @@ impl ChartInteractionState {
         self.dragging_order = None;
         self.measure = None;
         self.measuring_active = false;
+        self.measure_awaiting_second = false;
+        self.measure_press_pos = None;
     }
 
     pub fn cancel_placing(&mut self) {
         self.placing = None;
         self.measuring_active = false;
+        self.measure_awaiting_second = false;
+        self.measure_press_pos = None;
     }
 }
 
@@ -118,6 +135,8 @@ pub fn render_chart(
     magnet_enabled: &mut bool,
     default_risk_usdt: f64,
     candle_style: CandleStyle,
+    candle_color_scheme: CandleColorScheme,
+    show_grid: bool,
     fvg_config: &FvgConfig,
     ema_config: &EmaConfig,
     pa_config: &PriceActionConfig,
@@ -178,6 +197,7 @@ pub fn render_chart(
 
     let mut transform = ChartTransform::new(plot_rect, *viewport);
     let interval_ms = tf.interval_ms();
+    let candle_colors = palette.candle_colors(candle_color_scheme);
 
     if auto_btn_resp.clicked() {
         transform.viewport.auto_fit_y = !transform.viewport.auto_fit_y;
@@ -248,6 +268,8 @@ pub fn render_chart(
         ctrl_held,
         shift_held,
         raw_pointer_pos,
+        primary_pressed,
+        primary_released,
         multi_touch,
         is_touch_active,
     ) = ui.ctx().input(|i| {
@@ -265,6 +287,8 @@ pub fn render_chart(
             i.modifiers.ctrl || i.modifiers.command,
             i.modifiers.shift,
             pos,
+            i.pointer.primary_pressed(),
+            i.pointer.primary_released(),
             mt,
             any_touch,
         )
@@ -321,8 +345,16 @@ pub fn render_chart(
         if state.dragging.as_ref().is_some_and(|d| !d.pushed_undo) {
             state.dragging = None;
         }
-        if state.placing.as_ref().is_some_and(|p| p.drag_started) {
+        if state
+            .placing
+            .as_ref()
+            .is_some_and(|p| p.mode == PlacingMode::InitialPress)
+        {
             state.placing = None;
+        }
+        if state.measuring_active && !state.measure_awaiting_second {
+            state.measuring_active = false;
+            state.measure_press_pos = None;
         }
     } else if price_resp.hovered() {
         let scroll = if scroll_y.abs() >= scroll_x.abs() {
@@ -406,9 +438,11 @@ pub fn render_chart(
             candles,
             default_risk_usdt,
             effective_shift,
+            raw_pointer_pos,
             pointer_pos,
+            primary_pressed,
+            primary_released,
             touch_ui,
-            is_touch_active,
             positions,
             open_orders,
             &mut transform,
@@ -438,6 +472,7 @@ pub fn render_chart(
         plot_rect,
         price_axis_rect,
         &transform,
+        show_grid,
         palette,
     );
     draw_time_grid_and_axis(
@@ -446,6 +481,7 @@ pub fn render_chart(
         plot_rect,
         time_axis_rect,
         &transform,
+        show_grid,
         palette,
     );
 
@@ -490,6 +526,7 @@ pub fn render_chart(
             &transform,
             interval_ms,
             candle_style,
+            candle_colors,
             palette,
         );
         let ema_series = draw_ema_lines(&plot_painter, candles, &transform, ema_config);
@@ -510,9 +547,9 @@ pub fn render_chart(
     if let Some(last) = candles.last() {
         let live_y = transform.price_to_y(last.close);
         let live_color = if last.close >= last.open {
-            palette.bull
+            candle_colors.live_bull
         } else {
-            palette.bear
+            candle_colors.live_bear
         };
         if live_y >= plot_rect.top() && live_y <= plot_rect.bottom() {
             draw_dashed_segment(
@@ -543,7 +580,7 @@ pub fn render_chart(
                 live_y,
                 &format!("{}\n{}", format_price(last.close), countdown),
                 live_color,
-                Color32::WHITE,
+                contrast_fg(live_color),
                 28.0,
             );
             ui.ctx().request_repaint_after(Duration::from_secs(1));
@@ -569,43 +606,40 @@ pub fn render_chart(
     }
 
     if let (Some(placing), Some(pos)) = (&state.placing, pointer_pos) {
-        if plot_rect.contains(pos) {
-            let mut end = resolve_anchor(pos, &transform, &mut snapped_ring);
-            if placing.tool == ToolKind::TrendLine && effective_shift {
-                end.price = placing.start.price;
-            }
-            let preview_kind = match placing.tool {
-                ToolKind::TrendLine => DrawingKind::TrendLine {
-                    start: placing.start,
-                    end,
-                    extend_right: false,
-                },
-                _ => DrawingKind::Rectangle {
-                    start: placing.start,
-                    end,
-                    show_midline: true,
-                },
-            };
-            let preview = Drawing {
-                id: 0,
-                symbol: String::new(),
-                kind: preview_kind,
-                style: DrawingStyle::default(),
-                visible_tfs: u16::MAX,
-                locked: false,
-                note: String::new(),
-            };
-            draw_single_drawing(
-                &plot_painter,
-                painter,
-                plot_rect,
-                price_axis_rect,
-                &preview,
-                &transform,
-                true,
-                palette,
-            );
-        }
+        let clamped = clamp_pos_to_rect(pos, plot_rect);
+        let end = resolve_anchor(clamped, &transform, &mut snapped_ring);
+        let drag_commit_px = if touch_ui { 10.0 } else { 6.0 };
+        let is_drag =
+            raw_pointer_pos.is_some_and(|rp| rp.distance(placing.press_screen) >= drag_commit_px);
+        let (preview_kind, preview_style) = build_drawing_from_gesture(
+            placing.tool,
+            placing.start,
+            end,
+            is_drag,
+            effective_shift,
+            &transform,
+            interval_ms,
+            default_risk_usdt,
+        );
+        let preview = Drawing {
+            id: 0,
+            symbol: String::new(),
+            kind: preview_kind,
+            style: preview_style,
+            visible_tfs: u16::MAX,
+            locked: false,
+            note: String::new(),
+        };
+        draw_single_drawing(
+            &plot_painter,
+            painter,
+            plot_rect,
+            price_axis_rect,
+            &preview,
+            &transform,
+            true,
+            palette,
+        );
     }
 
     draw_exchange_overlays(
@@ -687,7 +721,15 @@ pub fn render_chart(
         }
     }
 
-    let hud_rect = draw_ohlc_hud(&plot_painter, plot_rect, symbol, tf, hud_candle, palette);
+    let hud_rect = draw_ohlc_hud(
+        &plot_painter,
+        plot_rect,
+        symbol,
+        tf,
+        hud_candle,
+        candle_colors,
+        palette,
+    );
     draw_ema_hud(
         &plot_painter,
         Pos2::new(hud_rect.left(), hud_rect.bottom() + 4.0),
@@ -830,9 +872,8 @@ fn handle_shortcuts(
     });
 
     if esc {
-        state.placing = None;
+        state.cancel_placing();
         state.measure = None;
-        state.measuring_active = false;
         state.selected_id = None;
         state.edit_popup_id = None;
         *active_tool = ToolKind::Cursor;
@@ -869,7 +910,115 @@ fn handle_shortcuts(
     }
     if let Some(t) = tool_key {
         *active_tool = t;
-        state.placing = None;
+        state.cancel_placing();
+    }
+}
+
+fn clamp_pos_to_rect(pos: Pos2, rect: Rect) -> Pos2 {
+    Pos2::new(
+        pos.x.clamp(rect.left(), rect.right()),
+        pos.y.clamp(rect.top(), rect.bottom()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_drawing_from_gesture(
+    tool: ToolKind,
+    start: Anchor,
+    mut end: Anchor,
+    is_drag: bool,
+    shift_held: bool,
+    transform: &ChartTransform,
+    interval_ms: i64,
+    default_risk_usdt: f64,
+) -> (DrawingKind, DrawingStyle) {
+    match tool {
+        ToolKind::HorizontalLine => (
+            DrawingKind::HorizontalLine {
+                price: if is_drag { end.price } else { start.price },
+                start_ts_ms: None,
+            },
+            DrawingStyle {
+                color: [255, 193, 7, 255],
+                ..Default::default()
+            },
+        ),
+        ToolKind::TrendLine => {
+            if shift_held {
+                end.price = start.price;
+            }
+            (
+                DrawingKind::TrendLine {
+                    start,
+                    end,
+                    extend_right: false,
+                },
+                DrawingStyle::default(),
+            )
+        }
+        ToolKind::LongPosition | ToolKind::ShortPosition => {
+            let is_long = tool == ToolKind::LongPosition;
+            let (stop_price, target_price, end_ts_ms) = if is_drag {
+                let min_dist = (start.price * 0.001).max(1e-9);
+                let delta = end.price - start.price;
+                let (sl, tp) = if is_long {
+                    if delta >= min_dist {
+                        ((start.price - delta * 0.5).max(1e-9), end.price)
+                    } else if delta <= -min_dist {
+                        (end.price.max(1e-9), start.price + (-delta) * 2.0)
+                    } else {
+                        let span = (transform.viewport.p_max - transform.viewport.p_min).max(1e-6);
+                        let sl_dist = (span * 0.08).max(start.price * 0.005);
+                        (
+                            (start.price - sl_dist).max(1e-9),
+                            start.price + sl_dist * 2.0,
+                        )
+                    }
+                } else if delta <= -min_dist {
+                    (start.price + (-delta) * 0.5, end.price.max(1e-9))
+                } else if delta >= min_dist {
+                    (end.price, (start.price - delta * 2.0).max(1e-9))
+                } else {
+                    let span = (transform.viewport.p_max - transform.viewport.p_min).max(1e-6);
+                    let sl_dist = (span * 0.08).max(start.price * 0.005);
+                    (
+                        start.price + sl_dist,
+                        (start.price - sl_dist * 2.0).max(1e-9),
+                    )
+                };
+                let width = (end.ts_ms - start.ts_ms).abs().max(interval_ms * 4);
+                (sl, tp, start.ts_ms + width)
+            } else {
+                let span = (transform.viewport.p_max - transform.viewport.p_min).max(1e-6);
+                let sl_dist = (span * 0.08).max(start.price * 0.005);
+                let tp_dist = sl_dist * 2.0;
+                let (sl, tp) = if is_long {
+                    ((start.price - sl_dist).max(1e-9), start.price + tp_dist)
+                } else {
+                    (start.price + sl_dist, (start.price - tp_dist).max(1e-9))
+                };
+                (sl, tp, start.ts_ms + interval_ms * 18)
+            };
+            (
+                DrawingKind::PositionBox {
+                    is_long,
+                    entry: start,
+                    stop_price,
+                    target_price,
+                    end_ts_ms,
+                    risk_usdt: default_risk_usdt,
+                },
+                DrawingStyle::default(),
+            )
+        }
+        _ => (
+            DrawingKind::Rectangle {
+                start,
+                end,
+                show_midline: true,
+            },
+            DrawingStyle::default(),
+        ),
     }
 }
 
@@ -883,9 +1032,11 @@ fn handle_plot_mouse(
     candles: &[Candle],
     default_risk_usdt: f64,
     shift_held: bool,
+    raw_pointer_pos: Option<Pos2>,
     pointer_pos: Option<Pos2>,
+    primary_pressed: bool,
+    primary_released: bool,
     touch_ui: bool,
-    is_touch_active: bool,
     positions: &[PositionInfo],
     open_orders: &[OpenOrder],
     transform: &mut ChartTransform,
@@ -900,13 +1051,14 @@ fn handle_plot_mouse(
         return;
     }
 
-    if plot_resp.double_clicked() && *active_tool == ToolKind::Cursor && state.selected_id.is_none()
-    {
-        transform.reset_view(candles, interval_ms);
-    }
+    let drag_commit_px = if touch_ui { 10.0 } else { 6.0 };
+    let mut just_finished_placing = false;
 
     if plot_resp.secondary_clicked() {
-        if let Some(pos) = plot_resp.interact_pointer_pos() {
+        if state.placing.is_some() || state.measuring_active {
+            state.cancel_placing();
+            *active_tool = ToolKind::Cursor;
+        } else if let Some(pos) = plot_resp.interact_pointer_pos() {
             if let Some((id, _)) = hit_test_topmost(drawings, symbol, tf, pos, transform) {
                 state.selected_id = Some(id);
                 state.edit_popup_id = Some(id);
@@ -918,119 +1070,154 @@ fn handle_plot_mouse(
         }
     }
 
-    if plot_resp.clicked() {
-        if let Some(pos) = plot_resp.interact_pointer_pos() {
-            state.edit_popup_id = None;
-            if *active_tool == ToolKind::Cursor {
-                if let Some(act) = hit_test_trade_buttons(
-                    symbol,
-                    positions,
-                    open_orders,
-                    pos,
-                    plot_rect,
-                    transform,
-                ) {
-                    out.trade_action = Some(act);
-                    return;
-                }
-            }
-            {
-                let anchor = resolve_anchor(pos, transform, snapped_ring);
-                match *active_tool {
-                    ToolKind::Cursor => {
-                        state.measure = None;
-                        state.selected_id = hit_test_topmost(drawings, symbol, tf, pos, transform)
-                            .map(|(id, _)| id);
-                    }
-                    ToolKind::HorizontalLine => {
-                        let id = drawings.add(
-                            symbol,
-                            DrawingKind::HorizontalLine {
-                                price: anchor.price,
-                                start_ts_ms: None,
-                            },
-                            DrawingStyle {
-                                color: [255, 193, 7, 255],
-                                ..Default::default()
-                            },
-                        );
-                        state.selected_id = Some(id);
-                        *active_tool = ToolKind::Cursor;
-                        out.drawings_dirty = true;
-                    }
-                    ToolKind::LongPosition | ToolKind::ShortPosition => {
-                        let is_long = *active_tool == ToolKind::LongPosition;
-                        let span = (transform.viewport.p_max - transform.viewport.p_min).max(1e-6);
-                        let sl_dist = (span * 0.08).max(anchor.price * 0.005);
-                        let tp_dist = sl_dist * 2.0;
-                        let (stop_price, target_price) = if is_long {
-                            ((anchor.price - sl_dist).max(1e-9), anchor.price + tp_dist)
-                        } else {
-                            (anchor.price + sl_dist, (anchor.price - tp_dist).max(1e-9))
-                        };
-                        let id = drawings.add(
-                            symbol,
-                            DrawingKind::PositionBox {
-                                is_long,
-                                entry: anchor,
-                                stop_price,
-                                target_price,
-                                end_ts_ms: anchor.ts_ms + interval_ms * 18,
-                                risk_usdt: default_risk_usdt,
-                            },
-                            DrawingStyle::default(),
-                        );
-                        state.selected_id = Some(id);
-                        *active_tool = ToolKind::Cursor;
-                        out.drawings_dirty = true;
-                    }
-                    ToolKind::TrendLine | ToolKind::Rectangle => {
-                        if let Some(placing) = state.placing.take() {
-                            let mut end = anchor;
-                            if placing.tool == ToolKind::TrendLine && shift_held {
-                                end.price = placing.start.price;
-                            }
-                            let kind = match placing.tool {
-                                ToolKind::TrendLine => DrawingKind::TrendLine {
-                                    start: placing.start,
-                                    end,
-                                    extend_right: false,
-                                },
-                                _ => DrawingKind::Rectangle {
-                                    start: placing.start,
-                                    end,
-                                    show_midline: true,
-                                },
-                            };
-                            let id = drawings.add(symbol, kind, DrawingStyle::default());
-                            state.selected_id = Some(id);
-                            *active_tool = ToolKind::Cursor;
-                            out.drawings_dirty = true;
-                        } else {
-                            state.placing = Some(PlacingState {
-                                tool: *active_tool,
-                                start: anchor,
-                                drag_started: false,
-                            });
-                        }
-                    }
-                    ToolKind::Measure => {
-                        if let Some((start, _)) = state.measure.filter(|_| state.measuring_active) {
-                            state.measure = Some((start, anchor));
-                            state.measuring_active = false;
+    // TradingView-style drawing: press immediately starts, drag previews, release commits;
+    // short click on TrendLine/Rectangle/Measure transitions into click-move-click mode.
+    if *active_tool != ToolKind::Cursor {
+        if primary_pressed && plot_resp.is_pointer_button_down_on() {
+            if let (Some(raw_pos), Some(draw_pos)) = (raw_pointer_pos, pointer_pos) {
+                if plot_rect.contains(raw_pos) {
+                    let anchor = resolve_anchor(
+                        clamp_pos_to_rect(draw_pos, plot_rect),
+                        transform,
+                        snapped_ring,
+                    );
+                    if *active_tool == ToolKind::Measure {
+                        if state.measuring_active && state.measure_awaiting_second {
+                            state.measure_press_pos = None;
                         } else {
                             state.measure = Some((anchor, anchor));
                             state.measuring_active = true;
+                            state.measure_awaiting_second = false;
+                            state.measure_press_pos = Some(raw_pos);
+                        }
+                    } else if let Some(ref mut placing) = state.placing {
+                        if placing.mode == PlacingMode::AwaitSecondClick {
+                            placing.mode = PlacingMode::SecondPress;
+                        }
+                    } else {
+                        state.edit_popup_id = None;
+                        state.placing = Some(PlacingState {
+                            tool: *active_tool,
+                            start: anchor,
+                            press_screen: raw_pos,
+                            mode: PlacingMode::InitialPress,
+                        });
+                    }
+                }
+            }
+        }
+
+        if primary_released {
+            if let Some(mut placing) = state.placing.take() {
+                let raw_pos = raw_pointer_pos.or_else(|| plot_resp.interact_pointer_pos());
+                let draw_pos = pointer_pos
+                    .or(raw_pos)
+                    .map(|p| clamp_pos_to_rect(p, plot_rect));
+                match placing.mode {
+                    PlacingMode::SecondPress => {
+                        if let Some(pos) = draw_pos {
+                            let end = resolve_anchor(pos, transform, snapped_ring);
+                            let (kind, style) = build_drawing_from_gesture(
+                                placing.tool,
+                                placing.start,
+                                end,
+                                true,
+                                shift_held,
+                                transform,
+                                interval_ms,
+                                default_risk_usdt,
+                            );
+                            let id = drawings.add(symbol, kind, style);
+                            state.selected_id = Some(id);
+                            out.drawings_dirty = true;
+                        }
+                        *active_tool = ToolKind::Cursor;
+                        just_finished_placing = true;
+                    }
+                    PlacingMode::InitialPress => {
+                        let moved = raw_pos
+                            .is_some_and(|rp| rp.distance(placing.press_screen) >= drag_commit_px);
+                        let is_two_point =
+                            matches!(placing.tool, ToolKind::TrendLine | ToolKind::Rectangle);
+                        if moved || !is_two_point {
+                            let end = draw_pos
+                                .map(|p| resolve_anchor(p, transform, snapped_ring))
+                                .unwrap_or(placing.start);
+                            let (kind, style) = build_drawing_from_gesture(
+                                placing.tool,
+                                placing.start,
+                                end,
+                                moved,
+                                shift_held,
+                                transform,
+                                interval_ms,
+                                default_risk_usdt,
+                            );
+                            let id = drawings.add(symbol, kind, style);
+                            state.selected_id = Some(id);
+                            *active_tool = ToolKind::Cursor;
+                            just_finished_placing = true;
+                            out.drawings_dirty = true;
+                        } else {
+                            placing.mode = PlacingMode::AwaitSecondClick;
+                            state.placing = Some(placing);
                         }
                     }
+                    PlacingMode::AwaitSecondClick => {
+                        state.placing = Some(placing);
+                    }
+                }
+            } else if *active_tool == ToolKind::Measure && state.measuring_active {
+                let raw_pos = raw_pointer_pos.or_else(|| plot_resp.interact_pointer_pos());
+                let moved = match (state.measure_press_pos, raw_pos) {
+                    (Some(start_p), Some(cur_p)) => cur_p.distance(start_p) >= drag_commit_px,
+                    _ => false,
+                };
+                if moved || state.measure_awaiting_second {
+                    if let (Some((start, _)), Some(pos)) = (state.measure, pointer_pos) {
+                        let end = resolve_anchor(
+                            clamp_pos_to_rect(pos, plot_rect),
+                            transform,
+                            snapped_ring,
+                        );
+                        state.measure = Some((start, end));
+                    }
+                    state.measuring_active = false;
+                    state.measure_awaiting_second = false;
+                    state.measure_press_pos = None;
+                    just_finished_placing = true;
+                } else {
+                    state.measure_awaiting_second = true;
                 }
             }
         }
     }
 
-    // Cursor feedback for drawings & draggable order lines when using the Cursor tool
-    if *active_tool == ToolKind::Cursor && plot_resp.hovered() {
-        if state.dragging.is_some() {
+    if plot_resp.double_clicked() && *active_tool == ToolKind::Cursor && state.selected_id.is_none()
+    {
+        transform.reset_view(candles, interval_ms);
+    }
+
+    if plot_resp.clicked() && *active_tool == ToolKind::Cursor && !just_finished_placing {
+        if let Some(pos) = plot_resp.interact_pointer_pos() {
+            state.edit_popup_id = None;
+            if let Some(act) =
+                hit_test_trade_buttons(symbol, positions, open_orders, pos, plot_rect, transform)
+            {
+                out.trade_action = Some(act);
+                return;
+            }
+            state.measure = None;
+            state.selected_id =
+                hit_test_topmost(drawings, symbol, tf, pos, transform).map(|(id, _)| id);
+        }
+    }
+
+    // Cursor feedback for drawings, active drawing tools & draggable order lines
+    if plot_resp.hovered() {
+        if *active_tool != ToolKind::Cursor {
+            plot_resp.ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+        } else if state.dragging.is_some() {
             plot_resp.ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
         } else if state.dragging_order.is_some() {
             plot_resp
@@ -1060,32 +1247,13 @@ fn handle_plot_mouse(
         }
     }
 
-    if plot_resp.drag_started() {
+    if plot_resp.drag_started() && *active_tool == ToolKind::Cursor {
         if let Some(pos) = plot_resp.interact_pointer_pos() {
-            let touch_draw_pos = if is_touch_active {
-                Pos2::new(pos.x, (pos.y - TOUCH_LIFT_Y).max(plot_rect.top() + 2.0))
-            } else {
-                pos
-            };
-            if touch_ui
-                && matches!(*active_tool, ToolKind::TrendLine | ToolKind::Rectangle)
-                && state.placing.is_none()
-            {
-                let anchor = resolve_anchor(touch_draw_pos, transform, snapped_ring);
-                state.placing = Some(PlacingState {
-                    tool: *active_tool,
-                    start: anchor,
-                    drag_started: true,
-                });
-            } else if touch_ui && *active_tool == ToolKind::Measure {
-                let anchor = resolve_anchor(touch_draw_pos, transform, snapped_ring);
-                state.measure = Some((anchor, anchor));
-                state.measuring_active = true;
-            } else if *active_tool == ToolKind::Cursor && shift_held {
+            if shift_held {
                 let anchor = resolve_anchor(pos, transform, snapped_ring);
                 state.measure = Some((anchor, anchor));
                 state.measuring_active = true;
-            } else if *active_tool == ToolKind::Cursor {
+            } else {
                 // Only allow dragging the currently selected drawing (prevents accidental drags while panning)
                 if let Some(sel_id) = state.selected_id {
                     if let Some(d) = drawings
@@ -1120,7 +1288,10 @@ fn handle_plot_mouse(
     if plot_resp.dragged() {
         if state.measuring_active {
             if let (Some((start, _)), Some(pos)) = (state.measure, pointer_pos) {
-                state.measure = Some((start, resolve_anchor(pos, transform, snapped_ring)));
+                state.measure = Some((
+                    start,
+                    resolve_anchor(clamp_pos_to_rect(pos, plot_rect), transform, snapped_ring),
+                ));
             }
         } else if let Some(drag) = &mut state.dragging {
             if let Some(pos) = pointer_pos {
@@ -1172,43 +1343,7 @@ fn handle_plot_mouse(
     }
 
     if plot_resp.drag_stopped() {
-        if let Some(mut placing) = state.placing.take() {
-            if placing.drag_started {
-                let end_pos = pointer_pos.or_else(|| plot_resp.interact_pointer_pos());
-                let start_screen =
-                    transform.data_to_screen(placing.start.ts_ms, placing.start.price);
-                if let Some(pos) = end_pos.filter(|p| start_screen.distance(*p) >= 10.0) {
-                    let mut end = resolve_anchor(pos, transform, snapped_ring);
-                    if placing.tool == ToolKind::TrendLine && shift_held {
-                        end.price = placing.start.price;
-                    }
-                    let kind = match placing.tool {
-                        ToolKind::TrendLine => DrawingKind::TrendLine {
-                            start: placing.start,
-                            end,
-                            extend_right: false,
-                        },
-                        _ => DrawingKind::Rectangle {
-                            start: placing.start,
-                            end,
-                            show_midline: true,
-                        },
-                    };
-                    let id = drawings.add(symbol, kind, DrawingStyle::default());
-                    state.selected_id = Some(id);
-                    *active_tool = ToolKind::Cursor;
-                    out.drawings_dirty = true;
-                } else {
-                    placing.drag_started = false;
-                    state.placing = Some(placing);
-                }
-            } else {
-                state.placing = Some(placing);
-            }
-        }
-        if state.measuring_active
-            && (*active_tool == ToolKind::Cursor || (touch_ui && *active_tool == ToolKind::Measure))
-        {
+        if state.measuring_active && *active_tool == ToolKind::Cursor {
             state.measuring_active = false;
         }
         if let Some(drag) = state.dragging.take() {
@@ -1225,9 +1360,10 @@ fn handle_plot_mouse(
 
     if state.measuring_active && *active_tool == ToolKind::Measure {
         if let (Some((start, _)), Some(pos)) = (state.measure, pointer_pos) {
-            if plot_rect.contains(pos) {
-                state.measure = Some((start, resolve_anchor(pos, transform, snapped_ring)));
-            }
+            state.measure = Some((
+                start,
+                resolve_anchor(clamp_pos_to_rect(pos, plot_rect), transform, snapped_ring),
+            ));
         }
     }
 }
@@ -1253,12 +1389,12 @@ fn render_touch_bars(
 
     if *active_tool != ToolKind::Cursor {
         let hint = match *active_tool {
-            ToolKind::HorizontalLine => "水平线：点击图表放置",
+            ToolKind::HorizontalLine => "水平线：点击或拖动放置",
             ToolKind::TrendLine => "趋势线：按住拖动或点两点",
             ToolKind::Rectangle => "矩形：按住拖动或点两点",
-            ToolKind::LongPosition => "做多仓位盒：点击入场位",
-            ToolKind::ShortPosition => "做空仓位盒：点击入场位",
-            ToolKind::Measure => "测距尺：按住拖动测量",
+            ToolKind::LongPosition => "做多仓位盒：点击或拖动绘制",
+            ToolKind::ShortPosition => "做空仓位盒：点击或拖动绘制",
+            ToolKind::Measure => "测距尺：按住拖动或点两点",
             ToolKind::Cursor => "",
         };
         let top_pos = Pos2::new(
@@ -1310,8 +1446,7 @@ fn render_touch_bars(
                             .clicked()
                         {
                             *active_tool = ToolKind::Cursor;
-                            state.placing = None;
-                            state.measuring_active = false;
+                            state.cancel_placing();
                         }
                     });
                 });

@@ -14,7 +14,7 @@ use crate::theme::{
     draw_magnet_icon, draw_moon_icon, draw_redo_icon, draw_reset_icon, draw_search_icon,
     draw_settings_icon, draw_sun_icon, draw_tool_icon, draw_trash_icon, draw_undo_icon,
     ghost_button, pill_button, rail_icon_button, toolbar_divider, top_icon_button, tv_input_field,
-    tv_pasteable_input_field, CandleStyle, ThemeMode, ThemePalette,
+    tv_pasteable_input_field, CandleColorScheme, CandleStyle, ThemeMode, ThemePalette,
 };
 use crate::trade_panel::{
     render_api_settings_content, render_confirm_modal, render_order_ticket,
@@ -1258,15 +1258,28 @@ impl MyRustTvApp {
                             });
                         }
 
-                        // Chart trading overlays quick toggles
+                        // Chart display quick toggles
                         ui.add_space(4.0);
                         ui.separator();
                         ui.add_space(2.0);
                         ui.label(
-                            RichText::new("图表交易叠加")
+                            RichText::new("图表显示")
                                 .size(11.0)
                                 .color(palette.text_muted),
                         );
+                        let mut mono =
+                            self.config.candle_color_scheme == CandleColorScheme::Monochrome;
+                        if ui.checkbox(&mut mono, "黑白 K 线配色").changed() {
+                            self.config.candle_color_scheme = if mono {
+                                CandleColorScheme::Monochrome
+                            } else {
+                                CandleColorScheme::Color
+                            };
+                            changed = true;
+                        }
+                        changed |= ui
+                            .checkbox(&mut self.config.show_grid, "显示背景网格")
+                            .changed();
                         changed |= ui
                             .checkbox(&mut self.config.show_chart_positions, "显示持仓与强平线")
                             .changed();
@@ -2255,6 +2268,48 @@ impl MyRustTvApp {
                         }
                     });
                 });
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("K 线配色")
+                            .size(12.0)
+                            .color(palette.text_secondary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if pill_button(
+                            ui,
+                            "黑白",
+                            self.config.candle_color_scheme == CandleColorScheme::Monochrome,
+                            palette,
+                        )
+                        .clicked()
+                        {
+                            self.config.candle_color_scheme = CandleColorScheme::Monochrome;
+                            cfg_dirty = true;
+                        }
+                        if pill_button(
+                            ui,
+                            "彩色",
+                            self.config.candle_color_scheme == CandleColorScheme::Color,
+                            palette,
+                        )
+                        .clicked()
+                        {
+                            self.config.candle_color_scheme = CandleColorScheme::Color;
+                            cfg_dirty = true;
+                        }
+                    });
+                });
+                if ui
+                    .checkbox(
+                        &mut self.config.show_grid,
+                        RichText::new("显示背景网格")
+                            .size(12.0)
+                            .color(palette.text_primary),
+                    )
+                    .changed()
+                {
+                    cfg_dirty = true;
+                }
 
                 #[cfg(target_os = "android")]
                 ui.horizontal(|ui| {
@@ -3094,6 +3149,8 @@ impl eframe::App for MyRustTvApp {
                     &mut self.config.magnet_enabled,
                     self.config.default_risk_usdt,
                     self.config.candle_style,
+                    self.config.candle_color_scheme,
+                    self.config.show_grid,
                     &self.config.fvg,
                     &self.config.ema,
                     &self.config.pa,

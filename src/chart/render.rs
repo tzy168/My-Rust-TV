@@ -1,6 +1,6 @@
 use crate::drawing::{calc_position_metrics, Anchor, Drawing, DrawingKind};
 use crate::model::{format_price, format_volume, visible_candle_slice, Candle, Timeframe};
-use crate::theme::{contrast_fg, CandleStyle, ThemePalette};
+use crate::theme::{contrast_fg, CandleColors, CandleStyle, ThemePalette};
 use crate::trading::{OpenOrder, PositionInfo};
 use crate::transform::{nice_step, ChartTransform};
 use chrono::{DateTime, Local, TimeZone};
@@ -88,6 +88,7 @@ pub fn draw_price_grid_and_axis(
     plot_rect: Rect,
     axis_rect: Rect,
     transform: &ChartTransform,
+    show_grid: bool,
     palette: &ThemePalette,
 ) {
     let range = (transform.viewport.p_max - transform.viewport.p_min).max(1e-9);
@@ -100,13 +101,15 @@ pub fn draw_price_grid_and_axis(
         if price > 0.0 {
             let y = transform.price_to_y(price);
             if y >= plot_rect.top() + 8.0 && y <= plot_rect.bottom() - 8.0 {
-                plot_painter.line_segment(
-                    [
-                        Pos2::new(plot_rect.left(), y),
-                        Pos2::new(plot_rect.right(), y),
-                    ],
-                    grid_stroke,
-                );
+                if show_grid {
+                    plot_painter.line_segment(
+                        [
+                            Pos2::new(plot_rect.left(), y),
+                            Pos2::new(plot_rect.right(), y),
+                        ],
+                        grid_stroke,
+                    );
+                }
                 painter.text(
                     Pos2::new(axis_rect.left() + 6.0, y),
                     Align2::LEFT_CENTER,
@@ -126,6 +129,7 @@ pub fn draw_time_grid_and_axis(
     plot_rect: Rect,
     axis_rect: Rect,
     transform: &ChartTransform,
+    show_grid: bool,
     palette: &ThemePalette,
 ) {
     let span_ms = (transform.viewport.t_max - transform.viewport.t_min).max(60_000.0);
@@ -159,13 +163,15 @@ pub fn draw_time_grid_and_axis(
         guard += 1;
         let x = transform.time_to_x(ts);
         if x >= plot_rect.left() + 24.0 && x <= plot_rect.right() - 24.0 {
-            plot_painter.line_segment(
-                [
-                    Pos2::new(x, plot_rect.top()),
-                    Pos2::new(x, plot_rect.bottom()),
-                ],
-                grid_stroke,
-            );
+            if show_grid {
+                plot_painter.line_segment(
+                    [
+                        Pos2::new(x, plot_rect.top()),
+                        Pos2::new(x, plot_rect.bottom()),
+                    ],
+                    grid_stroke,
+                );
+            }
             painter.text(
                 Pos2::new(x, axis_rect.center().y),
                 Align2::CENTER_CENTER,
@@ -192,6 +198,7 @@ fn format_axis_time(ts_ms: i64, span_ms: f64) -> String {
     dt.format(fmt).to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_candles_and_volume(
     painter: &egui::Painter,
     plot_rect: Rect,
@@ -199,6 +206,7 @@ pub fn draw_candles_and_volume(
     transform: &ChartTransform,
     interval_ms: i64,
     candle_style: CandleStyle,
+    candle_colors: CandleColors,
     palette: &ThemePalette,
 ) {
     let pad = interval_ms as f64;
@@ -218,23 +226,20 @@ pub fn draw_candles_and_volume(
     let max_vol = visible.iter().fold(0.0f64, |acc, c| acc.max(c.volume));
     let vol_max_h = plot_rect.height() * 0.16;
 
-    let bull_vol =
-        Color32::from_rgba_unmultiplied(palette.bull.r(), palette.bull.g(), palette.bull.b(), 56);
-    let bear_vol =
-        Color32::from_rgba_unmultiplied(palette.bear.r(), palette.bear.g(), palette.bear.b(), 56);
-    let bull_wick = Stroke::new(1.0_f32, palette.bull);
-    let bear_wick = Stroke::new(1.0_f32, palette.bear);
+    let bull_wick = Stroke::new(1.0_f32, candle_colors.bull_stroke);
+    let bear_wick = Stroke::new(1.0_f32, candle_colors.bear_stroke);
     const HOLLOW_STROKE_W: f32 = 1.0;
-    let bull_hollow_stroke = Stroke::new(HOLLOW_STROKE_W, palette.bull);
+    let bull_outline_stroke = Stroke::new(HOLLOW_STROKE_W, candle_colors.bull_stroke);
     let can_hollow = candle_style == CandleStyle::Hollow && half_w >= 1.5;
+    let bull_needs_outline = candle_colors.bull_fill != candle_colors.bull_stroke && half_w >= 1.5;
 
     for c in visible {
         let x = transform.time_to_x(c.open_time as f64);
         let is_bull = c.close >= c.open;
-        let (color, vol_color, wick_stroke) = if is_bull {
-            (palette.bull, bull_vol, bull_wick)
+        let (fill_color, vol_color, wick_stroke) = if is_bull {
+            (candle_colors.bull_fill, candle_colors.bull_vol, bull_wick)
         } else {
-            (palette.bear, bear_vol, bear_wick)
+            (candle_colors.bear_fill, candle_colors.bear_vol, bear_wick)
         };
 
         if max_vol > 0.0 {
@@ -255,7 +260,9 @@ pub fn draw_candles_and_volume(
         let bottom = y_open.max(y_close).max(top + 1.0);
         let body = Rect::from_min_max(Pos2::new(x - half_w, top), Pos2::new(x + half_w, bottom));
 
-        if can_hollow && is_bull && (bottom - top) >= 3.0 {
+        let draw_outlined_bull =
+            is_bull && (bottom - top) >= 3.0 && (can_hollow || bull_needs_outline);
+        if draw_outlined_bull {
             if y_high < top {
                 painter.line_segment([Pos2::new(x, y_high), Pos2::new(x, top)], wick_stroke);
             }
@@ -263,12 +270,20 @@ pub fn draw_candles_and_volume(
                 painter.line_segment([Pos2::new(x, bottom), Pos2::new(x, y_low)], wick_stroke);
             }
             // egui 0.29 的 rect_stroke 为居中描边，向内缩半个线宽使外轮廓与实心 K 线严格等宽等高
-            let hollow_rect = body.shrink(HOLLOW_STROKE_W * 0.5);
-            painter.rect_filled(hollow_rect, 0.0, palette.plot_bg);
-            painter.rect_stroke(hollow_rect, 0.0, bull_hollow_stroke);
+            let outlined_rect = body.shrink(HOLLOW_STROKE_W * 0.5);
+            let inner_fill = if can_hollow {
+                palette.plot_bg
+            } else {
+                fill_color
+            };
+            painter.rect_filled(outlined_rect, 0.0, inner_fill);
+            painter.rect_stroke(outlined_rect, 0.0, bull_outline_stroke);
         } else {
             painter.line_segment([Pos2::new(x, y_high), Pos2::new(x, y_low)], wick_stroke);
-            painter.rect_filled(body, 0.0, color);
+            painter.rect_filled(body, 0.0, fill_color);
+            if is_bull && bull_needs_outline {
+                painter.rect_stroke(body.shrink(HOLLOW_STROKE_W * 0.5), 0.0, bull_outline_stroke);
+            }
         }
     }
 }
@@ -371,7 +386,6 @@ pub fn draw_single_drawing(
             }
             let rect = raw_rect.intersect(visible_bounds);
             plot_painter.rect_filled(rect, 0.0, d.style.fill32());
-            plot_painter.rect_stroke(rect, 0.0, stroke);
             if *show_midline {
                 let mid_y = raw_rect.center().y;
                 if mid_y >= plot_rect.top() && mid_y <= plot_rect.bottom() {
@@ -441,31 +455,33 @@ pub fn draw_single_drawing(
                     .line_segment([ea, eb], Stroke::new(1.4_f32, palette.position_entry_line));
             }
 
-            let m = calc_position_metrics(
-                *is_long,
-                entry.price,
-                *stop_price,
-                *target_price,
-                *risk_usdt,
-            );
-            let side = if *is_long { "做多" } else { "做空" };
-            let label = format!(
-                "{side} | R:R {:.2} | TP +{:.2}% | SL -{:.2}% | 建议仓位 {:.0} U ({:.4})",
-                m.rr_ratio, m.target_pct, m.stop_pct, m.position_usdt, m.qty
-            );
-            let galley = plot_painter.layout_no_wrap(
-                label,
-                FontId::proportional(11.5),
-                palette.position_label_fg,
-            );
-            let pill_min = Pos2::new(x0.min(x1) + 4.0, y_entry - galley.size().y - 8.0);
-            let pill_rect = Rect::from_min_size(pill_min, galley.size() + Vec2::new(10.0, 4.0));
-            plot_painter.rect_filled(pill_rect, Rounding::same(4.0), palette.position_label_bg);
-            plot_painter.galley(
-                pill_rect.min + Vec2::new(5.0, 2.0),
-                galley,
-                palette.position_label_fg,
-            );
+            if selected {
+                let m = calc_position_metrics(
+                    *is_long,
+                    entry.price,
+                    *stop_price,
+                    *target_price,
+                    *risk_usdt,
+                );
+                let side = if *is_long { "做多" } else { "做空" };
+                let label = format!(
+                    "{side} | R:R {:.2} | TP +{:.2}% | SL -{:.2}% | 建议仓位 {:.0} U ({:.4})",
+                    m.rr_ratio, m.target_pct, m.stop_pct, m.position_usdt, m.qty
+                );
+                let galley = plot_painter.layout_no_wrap(
+                    label,
+                    FontId::proportional(11.5),
+                    palette.position_label_fg,
+                );
+                let pill_min = Pos2::new(x0.min(x1) + 4.0, y_entry - galley.size().y - 8.0);
+                let pill_rect = Rect::from_min_size(pill_min, galley.size() + Vec2::new(10.0, 4.0));
+                plot_painter.rect_filled(pill_rect, Rounding::same(4.0), palette.position_label_bg);
+                plot_painter.galley(
+                    pill_rect.min + Vec2::new(5.0, 2.0),
+                    galley,
+                    palette.position_label_fg,
+                );
+            }
         }
     }
 
@@ -614,6 +630,7 @@ pub fn draw_ohlc_hud(
     symbol: &str,
     tf: Timeframe,
     candle: Option<Candle>,
+    candle_colors: CandleColors,
     palette: &ThemePalette,
 ) -> Rect {
     // TradingView-style clean translucent legend row with colored OHLC values
@@ -629,9 +646,9 @@ pub fn draw_ohlc_hud(
         let chg = c.close - c.open;
         let pct = (chg / c.open.max(1e-9)) * 100.0;
         let val_col = if chg >= 0.0 {
-            palette.bull
+            candle_colors.hud_bull
         } else {
-            palette.bear
+            candle_colors.hud_bear
         };
         let pairs: Vec<(&str, String, Color32)> = vec![
             ("开 ", format_price(c.open), val_col),

@@ -36,6 +36,27 @@ impl CandleStyle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CandleColorScheme {
+    #[default]
+    Color,
+    Monochrome,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CandleColors {
+    pub bull_fill: Color32,
+    pub bull_stroke: Color32,
+    pub bear_fill: Color32,
+    pub bear_stroke: Color32,
+    pub bull_vol: Color32,
+    pub bear_vol: Color32,
+    pub hud_bull: Color32,
+    pub hud_bear: Color32,
+    pub live_bull: Color32,
+    pub live_bear: Color32,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {
     pub plot_bg: Color32,
@@ -139,6 +160,66 @@ impl ThemePalette {
         match mode {
             ThemeMode::Dark => Self::dark(),
             ThemeMode::Light => Self::light(),
+        }
+    }
+
+    pub fn candle_colors(&self, scheme: CandleColorScheme) -> CandleColors {
+        match scheme {
+            CandleColorScheme::Color => CandleColors {
+                bull_fill: self.bull,
+                bull_stroke: self.bull,
+                bear_fill: self.bear,
+                bear_stroke: self.bear,
+                bull_vol: Color32::from_rgba_unmultiplied(
+                    self.bull.r(),
+                    self.bull.g(),
+                    self.bull.b(),
+                    56,
+                ),
+                bear_vol: Color32::from_rgba_unmultiplied(
+                    self.bear.r(),
+                    self.bear.g(),
+                    self.bear.b(),
+                    56,
+                ),
+                hud_bull: self.bull,
+                hud_bear: self.bear,
+                live_bull: self.bull,
+                live_bear: self.bear,
+            },
+            CandleColorScheme::Monochrome => {
+                if self.plot_bg.r() < 128 {
+                    let bull = Color32::from_rgb(240, 243, 248);
+                    let bear = Color32::from_rgb(102, 108, 122);
+                    let bear_stroke = Color32::from_rgb(128, 134, 148);
+                    CandleColors {
+                        bull_fill: bull,
+                        bull_stroke: bull,
+                        bear_fill: bear,
+                        bear_stroke,
+                        bull_vol: Color32::from_rgba_unmultiplied(240, 243, 248, 56),
+                        bear_vol: Color32::from_rgba_unmultiplied(110, 116, 130, 56),
+                        hud_bull: bull,
+                        hud_bear: Color32::from_rgb(152, 158, 172),
+                        live_bull: Color32::from_rgb(232, 236, 244),
+                        live_bear: Color32::from_rgb(112, 118, 132),
+                    }
+                } else {
+                    let ink = Color32::from_rgb(24, 27, 34);
+                    CandleColors {
+                        bull_fill: Color32::WHITE,
+                        bull_stroke: ink,
+                        bear_fill: ink,
+                        bear_stroke: ink,
+                        bull_vol: Color32::from_rgba_unmultiplied(140, 146, 158, 52),
+                        bear_vol: Color32::from_rgba_unmultiplied(24, 27, 34, 56),
+                        hud_bull: ink,
+                        hud_bear: Color32::from_rgb(112, 117, 128),
+                        live_bull: Color32::from_rgb(82, 87, 98),
+                        live_bear: ink,
+                    }
+                }
+            }
         }
     }
 }

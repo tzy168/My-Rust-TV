@@ -1,5 +1,5 @@
 use crate::chart::{EmaConfig, FvgConfig, PriceActionConfig};
-use crate::theme::{CandleStyle, ThemeMode};
+use crate::theme::{CandleColorScheme, CandleStyle, ThemeMode};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "android")]
@@ -161,6 +161,8 @@ pub struct AppConfig {
     pub default_risk_usdt: f64,
     pub theme: ThemeMode,
     pub candle_style: CandleStyle,
+    pub candle_color_scheme: CandleColorScheme,
+    pub show_grid: bool,
     pub confirm_orders: bool,
     pub max_order_notional_usdt: f64,
     pub show_chart_positions: bool,
@@ -188,6 +190,8 @@ impl Default for AppConfig {
             default_risk_usdt: 100.0,
             theme: ThemeMode::Dark,
             candle_style: CandleStyle::Solid,
+            candle_color_scheme: CandleColorScheme::Color,
+            show_grid: true,
             confirm_orders: true,
             max_order_notional_usdt: 10_000.0,
             show_chart_positions: true,
@@ -427,6 +431,8 @@ mod tests {
         assert_eq!(cfg.watchlist, vec!["BTCUSDT", "ETHUSDT"]);
         assert_eq!(cfg.theme, ThemeMode::Dark);
         assert_eq!(cfg.candle_style, CandleStyle::Solid);
+        assert_eq!(cfg.candle_color_scheme, CandleColorScheme::Color);
+        assert!(cfg.show_grid);
         assert!(!cfg.ema.enabled);
         assert_eq!(cfg.ema.lines.len(), 1);
         assert_eq!(cfg.ema.lines[0].period, 20);
@@ -443,12 +449,16 @@ mod tests {
         let updated = AppConfig {
             theme: ThemeMode::Light,
             candle_style: CandleStyle::Hollow,
+            candle_color_scheme: CandleColorScheme::Monochrome,
+            show_grid: false,
             ..cfg
         };
         let serialized = serde_json::to_string(&updated).expect("serialize");
         let loaded: AppConfig = serde_json::from_str(&serialized).expect("roundtrip");
         assert_eq!(loaded.theme, ThemeMode::Light);
         assert_eq!(loaded.candle_style, CandleStyle::Hollow);
+        assert_eq!(loaded.candle_color_scheme, CandleColorScheme::Monochrome);
+        assert!(!loaded.show_grid);
     }
 
     #[test]
