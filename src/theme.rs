@@ -990,3 +990,168 @@ pub fn draw_rotate_screen_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
     painter.line_segment([tip, tip + Vec2::new(-3.0, -1.0)], s);
     painter.line_segment([tip, tip + Vec2::new(-0.3, -3.1)], s);
 }
+
+pub fn draw_replay_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
+    let s = Stroke::new(1.4_f32, fg);
+    let cy = r.center().y;
+    let h = r.height() * 0.31;
+    let cx = r.center().x;
+    for dx in [-2.6_f32, 2.2_f32] {
+        let tip_x = cx + dx - 2.4;
+        let back_x = cx + dx + 2.0;
+        painter.line_segment([Pos2::new(back_x, cy - h), Pos2::new(tip_x, cy)], s);
+        painter.line_segment([Pos2::new(tip_x, cy), Pos2::new(back_x, cy + h)], s);
+    }
+}
+
+pub fn draw_glossary_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
+    let s = Stroke::new(1.3_f32, fg);
+    let cx = r.center().x;
+    let top = r.top() + 2.5;
+    let bot = r.bottom() - 2.0;
+    let left = r.left() + 1.5;
+    let right = r.right() - 1.5;
+    // Open book outline
+    painter.add(Shape::line(
+        vec![
+            Pos2::new(cx, top + 1.2),
+            Pos2::new(left, top),
+            Pos2::new(left, bot - 1.0),
+            Pos2::new(cx, bot),
+            Pos2::new(right, bot - 1.0),
+            Pos2::new(right, top),
+            Pos2::new(cx, top + 1.2),
+        ],
+        s,
+    ));
+    painter.line_segment([Pos2::new(cx, top + 1.2), Pos2::new(cx, bot)], s);
+}
+
+pub fn draw_play_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
+    let cy = r.center().y;
+    let h = r.height() * 0.36;
+    let l = r.center().x - r.width() * 0.22;
+    let ri = r.center().x + r.width() * 0.28;
+    painter.add(Shape::convex_polygon(
+        vec![
+            Pos2::new(l, cy - h),
+            Pos2::new(ri, cy),
+            Pos2::new(l, cy + h),
+        ],
+        fg,
+        Stroke::NONE,
+    ));
+}
+
+pub fn draw_pause_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
+    let cy = r.center().y;
+    let h = r.height() * 0.66;
+    let bar_w = 2.6_f32;
+    let gap = 2.2_f32;
+    let cx = r.center().x;
+    painter.rect_filled(
+        Rect::from_center_size(Pos2::new(cx - gap - bar_w * 0.5, cy), Vec2::new(bar_w, h)),
+        Rounding::same(1.0),
+        fg,
+    );
+    painter.rect_filled(
+        Rect::from_center_size(Pos2::new(cx + gap + bar_w * 0.5, cy), Vec2::new(bar_w, h)),
+        Rounding::same(1.0),
+        fg,
+    );
+}
+
+pub fn draw_step_back_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
+    let cy = r.center().y;
+    let h = r.height() * 0.34;
+    let bar_x = r.center().x - 3.6;
+    painter.line_segment(
+        [Pos2::new(bar_x, cy - h), Pos2::new(bar_x, cy + h)],
+        Stroke::new(1.6_f32, fg),
+    );
+    painter.add(Shape::convex_polygon(
+        vec![
+            Pos2::new(bar_x + 1.2, cy),
+            Pos2::new(bar_x + 7.2, cy - h),
+            Pos2::new(bar_x + 7.2, cy + h),
+        ],
+        fg,
+        Stroke::NONE,
+    ));
+}
+
+pub fn draw_step_forward_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
+    let cy = r.center().y;
+    let h = r.height() * 0.34;
+    let bar_x = r.center().x + 3.6;
+    painter.line_segment(
+        [Pos2::new(bar_x, cy - h), Pos2::new(bar_x, cy + h)],
+        Stroke::new(1.6_f32, fg),
+    );
+    painter.add(Shape::convex_polygon(
+        vec![
+            Pos2::new(bar_x - 1.2, cy),
+            Pos2::new(bar_x - 7.2, cy - h),
+            Pos2::new(bar_x - 7.2, cy + h),
+        ],
+        fg,
+        Stroke::NONE,
+    ));
+}
+
+pub fn draw_scissors_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
+    let s = Stroke::new(1.3_f32, fg);
+    let c = r.center();
+    let rad = 2.1_f32;
+    let left_top = Pos2::new(c.x - 3.6, c.y + 3.4);
+    let right_bot = Pos2::new(c.x + 3.6, c.y + 3.4);
+    painter.circle_stroke(left_top, rad, s);
+    painter.circle_stroke(right_bot, rad, s);
+    painter.line_segment(
+        [
+            Pos2::new(c.x - 2.2, c.y + 1.8),
+            Pos2::new(c.x + 3.2, c.y - 4.8),
+        ],
+        s,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(c.x + 2.2, c.y + 1.8),
+            Pos2::new(c.x - 3.2, c.y - 4.8),
+        ],
+        s,
+    );
+}
+
+pub fn draw_shuffle_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
+    let s = Stroke::new(1.3_f32, fg);
+    let l = r.left() + 1.8;
+    let ri = r.right() - 2.0;
+    let top = r.center().y - 3.4;
+    let bot = r.center().y + 3.4;
+    let mid_l = r.center().x - 1.8;
+    let mid_r = r.center().x + 1.8;
+    painter.add(Shape::line(
+        vec![
+            Pos2::new(l, top),
+            Pos2::new(mid_l, top),
+            Pos2::new(mid_r, bot),
+            Pos2::new(ri, bot),
+        ],
+        s,
+    ));
+    painter.add(Shape::line(
+        vec![
+            Pos2::new(l, bot),
+            Pos2::new(mid_l, bot),
+            Pos2::new(mid_r, top),
+            Pos2::new(ri, top),
+        ],
+        s,
+    ));
+    // Arrow tips
+    painter.line_segment([Pos2::new(ri, top), Pos2::new(ri - 2.3, top - 1.8)], s);
+    painter.line_segment([Pos2::new(ri, top), Pos2::new(ri - 2.3, top + 1.8)], s);
+    painter.line_segment([Pos2::new(ri, bot), Pos2::new(ri - 2.3, bot - 1.8)], s);
+    painter.line_segment([Pos2::new(ri, bot), Pos2::new(ri - 2.3, bot + 1.8)], s);
+}

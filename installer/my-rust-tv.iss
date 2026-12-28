@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "1.2.6"
+  #define AppVersion "1.3.0"
 #endif
 #ifndef BinaryPath
   #define BinaryPath "..\target\release\my-rust-tv.exe"

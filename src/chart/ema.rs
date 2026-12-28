@@ -91,6 +91,21 @@ impl EmaConfig {
             color,
         });
     }
+
+    pub fn ensure_ema20_enabled(&mut self) {
+        self.enabled = true;
+        if let Some(line) = self.lines.iter_mut().find(|l| l.period == 20) {
+            line.enabled = true;
+            return;
+        }
+        if self.lines.len() < MAX_EMA_LINES {
+            self.lines.insert(0, EmaLine::default());
+        } else if let Some(slot) = self.lines.iter_mut().find(|l| !l.enabled) {
+            *slot = EmaLine::default();
+        } else if let Some(last) = self.lines.last_mut() {
+            *last = EmaLine::default();
+        }
+    }
 }
 
 pub struct EmaSeries {
@@ -288,5 +303,71 @@ mod tests {
         assert_eq!(cfg.lines.len(), 2);
         assert_eq!(cfg.lines[1].period, 50);
         assert_ne!(cfg.lines[1].color, cfg.lines[0].color);
+    }
+
+    #[test]
+    fn test_ensure_ema20_enabled() {
+        // 默认禁用 -> 开启并保留 EMA20
+        let mut cfg = EmaConfig::default();
+        cfg.ensure_ema20_enabled();
+        assert!(cfg.enabled);
+        assert!(cfg.lines.iter().any(|l| l.period == 20 && l.enabled));
+
+        // 已有被禁用的 EMA20 -> 仅重新开启
+        cfg.enabled = false;
+        cfg.lines[0].enabled = false;
+        cfg.ensure_ema20_enabled();
+        assert!(cfg.enabled);
+        assert!(cfg.lines[0].period == 20 && cfg.lines[0].enabled);
+        assert_eq!(cfg.lines.len(), 1);
+
+        // 仅有 EMA50 -> 在首位插入 EMA20
+        let mut only_50 = EmaConfig {
+            enabled: false,
+            lines: vec![EmaLine {
+                period: 50,
+                enabled: true,
+                color: EMA_PALETTE[1],
+            }],
+        };
+        only_50.ensure_ema20_enabled();
+        assert!(only_50.enabled);
+        assert_eq!(only_50.lines.len(), 2);
+        assert_eq!(only_50.lines[0].period, 20);
+        assert!(only_50.lines[0].enabled);
+
+        // 已满 MAX_EMA_LINES 且无 EMA20 -> 替换首个禁用槽位
+        let mut full = EmaConfig {
+            enabled: false,
+            lines: (0..MAX_EMA_LINES)
+                .map(|i| EmaLine {
+                    period: 30 + i * 10,
+                    enabled: i != 2,
+                    color: EMA_PALETTE[i % EMA_PALETTE.len()],
+                })
+                .collect(),
+        };
+        full.ensure_ema20_enabled();
+        assert!(full.enabled);
+        assert_eq!(full.lines.len(), MAX_EMA_LINES);
+        assert_eq!(full.lines[2].period, 20);
+        assert!(full.lines[2].enabled);
+
+        // 已满 MAX_EMA_LINES 且全部启用 -> 替换最后一条
+        let mut full_enabled = EmaConfig {
+            enabled: false,
+            lines: (0..MAX_EMA_LINES)
+                .map(|i| EmaLine {
+                    period: 30 + i * 10,
+                    enabled: true,
+                    color: EMA_PALETTE[i % EMA_PALETTE.len()],
+                })
+                .collect(),
+        };
+        full_enabled.ensure_ema20_enabled();
+        assert!(full_enabled.enabled);
+        assert_eq!(full_enabled.lines.len(), MAX_EMA_LINES);
+        assert_eq!(full_enabled.lines.last().unwrap().period, 20);
+        assert!(full_enabled.lines.last().unwrap().enabled);
     }
 }

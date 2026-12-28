@@ -5,16 +5,21 @@ use crate::chart::{
 };
 use crate::clipboard::copy_text;
 use crate::drawing::{DrawingStore, ToolKind};
+use crate::glossary::{render_glossary_panel, GlossaryState};
 use crate::model::{
     app_data_dir, load_json, merge_older_candles, merge_recent_candles, save_json, upsert_candle,
     AppConfig, Candle, ConnectionStatus, MarketEvent, Timeframe,
 };
+use crate::replay::{
+    render_replay_controls, render_selecting_banner, ReplayControlAction, ReplaySession,
+};
 use crate::theme::{
     accent_button, apply_egui_theme, draw_candles_icon, draw_chevron_down, draw_close_icon,
-    draw_magnet_icon, draw_moon_icon, draw_redo_icon, draw_reset_icon, draw_search_icon,
-    draw_settings_icon, draw_sun_icon, draw_tool_icon, draw_trash_icon, draw_undo_icon,
-    ghost_button, pill_button, rail_icon_button, toolbar_divider, top_icon_button, tv_input_field,
-    tv_pasteable_input_field, CandleColorScheme, CandleStyle, ThemeMode, ThemePalette,
+    draw_glossary_icon, draw_magnet_icon, draw_moon_icon, draw_redo_icon, draw_replay_icon,
+    draw_reset_icon, draw_search_icon, draw_settings_icon, draw_sun_icon, draw_tool_icon,
+    draw_trash_icon, draw_undo_icon, ghost_button, pill_button, rail_icon_button, toolbar_divider,
+    top_icon_button, tv_input_field, tv_pasteable_input_field, CandleColorScheme, CandleStyle,
+    ThemeMode, ThemePalette,
 };
 use crate::trade_panel::{
     render_api_settings_content, render_confirm_modal, render_order_ticket,
@@ -176,6 +181,8 @@ pub struct MyRustTvApp {
     exit_ip_rx: Option<Receiver<Result<String, String>>>,
     initialized: bool,
     need_reset_view: bool,
+    replay: ReplaySession,
+    glossary: GlossaryState,
 }
 
 impl Drop for MyRustTvApp {
@@ -248,6 +255,34 @@ impl MyRustTvApp {
             exit_ip_rx: None,
             initialized: false,
             need_reset_view: true,
+            replay: ReplaySession::new(),
+            glossary: GlossaryState::default(),
+        }
+    }
+
+    fn active_drawings(&self) -> &DrawingStore {
+        if self.replay.is_active() {
+            &self.replay.drawings
+        } else {
+            &self.drawings
+        }
+    }
+
+    fn active_drawings_mut(&mut self) -> &mut DrawingStore {
+        if self.replay.is_active() {
+            &mut self.replay.drawings
+        } else {
+            &mut self.drawings
+        }
+    }
+
+    fn exit_replay(&mut self, toast_msg: Option<&str>) {
+        self.replay
+            .exit(&mut self.config.ema, &mut self.show_trade_panels);
+        self.chart_state.reset_transient();
+        self.need_reset_view = true;
+        if let Some(msg) = toast_msg {
+            self.set_toast(true, msg.to_string());
         }
     }
 
@@ -434,6 +469,11 @@ impl MyRustTvApp {
     }
 
     fn switch_feed(&mut self, ctx: &egui::Context, symbol_changed: bool) {
+        if !self.replay.is_off() {
+            self.replay
+                .exit(&mut self.config.ema, &mut self.show_trade_panels);
+            self.set_toast(true, "已切换品种/周期，自动退出回放模式".to_string());
+        }
         self.candles.clear();
         self.need_reset_view = true;
         self.chart_state.reset_transient();
@@ -535,11 +575,14 @@ impl MyRustTvApp {
                             self.feed.no_more_older = true;
                         }
                         merge_older_candles(&mut self.candles, candles);
+                        self.replay.sync_after_candles_changed(&self.candles);
                     } else if is_backfill {
                         merge_recent_candles(&mut self.candles, candles);
+                        self.replay.sync_after_candles_changed(&self.candles);
                         candle_updated = true;
                     } else {
                         self.candles = candles;
+                        self.replay.sync_after_candles_changed(&self.candles);
                         self.need_reset_view = true;
                     }
                 }
@@ -548,14 +591,16 @@ impl MyRustTvApp {
                     let close_price = candle.close;
                     let new_open_ts = candle.open_time;
                     upsert_candle(&mut self.candles, candle);
-                    if let Some(prev_ts) = prev_last_ts {
-                        if new_open_ts > prev_ts
-                            && (prev_ts as f64) >= self.viewport.t_min
-                            && (prev_ts as f64) <= self.viewport.t_max
-                        {
-                            let dt = (new_open_ts - prev_ts) as f64;
-                            self.viewport.t_min += dt;
-                            self.viewport.t_max += dt;
+                    if !self.replay.is_active() {
+                        if let Some(prev_ts) = prev_last_ts {
+                            if new_open_ts > prev_ts
+                                && (prev_ts as f64) >= self.viewport.t_min
+                                && (prev_ts as f64) <= self.viewport.t_max
+                            {
+                                let dt = (new_open_ts - prev_ts) as f64;
+                                self.viewport.t_min += dt;
+                                self.viewport.t_max += dt;
+                            }
                         }
                     }
                     self.update_live_position_pnl(close_price);
@@ -567,7 +612,11 @@ impl MyRustTvApp {
                 _ => {}
             }
         }
-        if candle_updated && self.viewport.auto_fit_y && !self.candles.is_empty() {
+        if candle_updated
+            && !self.replay.is_active()
+            && self.viewport.auto_fit_y
+            && !self.candles.is_empty()
+        {
             let mut tf = ChartTransform::new(
                 egui::Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(1000.0, 600.0)),
                 self.viewport,
@@ -1468,6 +1517,82 @@ impl MyRustTvApp {
                 }
             },
         );
+
+        // Bar Replay toggle button
+        let compact_replay = is_portrait_viewport(ctx) || ctx.screen_rect().width() < 780.0;
+        let replay_active = !self.replay.is_off();
+        let replay_resp = if compact_replay {
+            top_icon_button(
+                ui,
+                replay_active,
+                if replay_active {
+                    "退出 K 线回放"
+                } else {
+                    "K 线回放（复盘练习，支持全部画线与 EMA20）"
+                },
+                palette,
+                draw_replay_icon,
+            )
+        } else {
+            let lbl_g = ui.painter().layout_no_wrap(
+                "回放".to_string(),
+                egui::FontId::proportional(12.0),
+                Color32::PLACEHOLDER,
+            );
+            let (rrect, rresp) =
+                ui.allocate_exact_size(Vec2::new(lbl_g.size().x + 30.0, 26.0), Sense::click());
+            if ui.is_rect_visible(rrect) {
+                if replay_active {
+                    ui.painter()
+                        .rect_filled(rrect, Rounding::same(6.0), palette.active_fill);
+                } else if rresp.hovered() {
+                    ui.painter()
+                        .rect_filled(rrect, Rounding::same(6.0), palette.hover_bg);
+                }
+                let fg = if replay_active {
+                    palette.active_text
+                } else if rresp.hovered() {
+                    palette.text_primary
+                } else {
+                    palette.text_secondary
+                };
+                draw_replay_icon(
+                    ui.painter(),
+                    Rect::from_center_size(
+                        Pos2::new(rrect.left() + 12.0, rrect.center().y),
+                        Vec2::splat(13.0),
+                    ),
+                    fg,
+                );
+                ui.painter().galley(
+                    Pos2::new(rrect.left() + 22.0, rrect.center().y - lbl_g.size().y * 0.5),
+                    lbl_g,
+                    fg,
+                );
+            }
+            if rresp.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            rresp.on_hover_text(if replay_active {
+                "退出 K 线回放并恢复实时行情"
+            } else {
+                "K 线回放（复盘练习，自动开启 EMA20 并隔离画线）"
+            })
+        };
+        if replay_resp.clicked() {
+            if self.replay.is_off() {
+                if !self.replay.begin_selecting(&self.candles) {
+                    self.set_toast(false, "历史 K 线加载中，请稍后再开启回放".to_string());
+                } else {
+                    self.show_trade_panels = false;
+                    self.chart_state.reset_transient();
+                }
+            } else if self.replay.is_selecting() {
+                self.replay.cancel_selecting();
+            } else {
+                self.exit_replay(Some("已退出回放模式，恢复实时行情"));
+            }
+        }
     }
 
     fn render_top_bar_utilities(
@@ -1523,7 +1648,80 @@ impl MyRustTvApp {
                 .on_hover_text("展开 / 收起下单面板与持仓挂单列表")
                 .clicked()
             {
-                self.show_trade_panels = !self.show_trade_panels;
+                if self.replay.is_active() {
+                    self.set_toast(
+                        false,
+                        "回放模式下已暂停实盘交易，退出回放后可下单".to_string(),
+                    );
+                } else {
+                    self.show_trade_panels = !self.show_trade_panels;
+                    if self.show_trade_panels {
+                        self.glossary.open = false;
+                    }
+                }
+            }
+
+            // Price Action glossary toggle button
+            let glossary_resp = if portrait {
+                top_icon_button(
+                    ui,
+                    self.glossary.open,
+                    "Price Action 术语速查",
+                    palette,
+                    draw_glossary_icon,
+                )
+            } else {
+                let lbl_g = ui.painter().layout_no_wrap(
+                    "术语".to_string(),
+                    egui::FontId::proportional(12.0),
+                    Color32::PLACEHOLDER,
+                );
+                let (grect, gresp) =
+                    ui.allocate_exact_size(Vec2::new(lbl_g.size().x + 30.0, 26.0), Sense::click());
+                if ui.is_rect_visible(grect) {
+                    if self.glossary.open {
+                        ui.painter()
+                            .rect_filled(grect, Rounding::same(6.0), palette.active_fill);
+                    } else if gresp.hovered() {
+                        ui.painter()
+                            .rect_filled(grect, Rounding::same(6.0), palette.hover_bg);
+                    }
+                    let fg = if self.glossary.open {
+                        palette.active_text
+                    } else if gresp.hovered() {
+                        palette.text_primary
+                    } else {
+                        palette.text_secondary
+                    };
+                    draw_glossary_icon(
+                        ui.painter(),
+                        Rect::from_center_size(
+                            Pos2::new(grect.left() + 12.0, grect.center().y),
+                            Vec2::splat(13.0),
+                        ),
+                        fg,
+                    );
+                    ui.painter().galley(
+                        Pos2::new(grect.left() + 22.0, grect.center().y - lbl_g.size().y * 0.5),
+                        lbl_g,
+                        fg,
+                    );
+                }
+                if gresp.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                gresp.on_hover_text(if cfg!(target_os = "macos") {
+                    "Price Action 术语速查 (Cmd+G)"
+                } else {
+                    "Price Action 术语速查 (Ctrl+G)"
+                })
+            };
+            if glossary_resp.clicked() {
+                self.glossary.open = !self.glossary.open;
+                if self.glossary.open {
+                    self.glossary.focus_search = true;
+                    self.show_trade_panels = false;
+                }
             }
 
             // Settings gear button (consolidates Chart, Proxy, API & Updates)
@@ -2991,7 +3189,7 @@ impl MyRustTvApp {
                             if rail_icon_button(
                                 ui,
                                 false,
-                                self.drawings.can_undo(),
+                                self.active_drawings().can_undo(),
                                 if cfg!(target_os = "macos") {
                                     "撤销 (Cmd+Z)"
                                 } else {
@@ -3001,14 +3199,15 @@ impl MyRustTvApp {
                                 draw_undo_icon,
                             )
                             .clicked()
-                                && self.drawings.undo()
+                                && self.active_drawings_mut().undo()
+                                && !self.replay.is_active()
                             {
                                 self.drawings.save(&self.drawings_path);
                             }
                             if rail_icon_button(
                                 ui,
                                 false,
-                                self.drawings.can_redo(),
+                                self.active_drawings().can_redo(),
                                 if cfg!(target_os = "macos") {
                                     "重做 (Cmd+Shift+Z)"
                                 } else {
@@ -3018,7 +3217,8 @@ impl MyRustTvApp {
                                 draw_redo_icon,
                             )
                             .clicked()
-                                && self.drawings.redo()
+                                && self.active_drawings_mut().redo()
+                                && !self.replay.is_active()
                             {
                                 self.drawings.save(&self.drawings_path);
                             }
@@ -3031,11 +3231,15 @@ impl MyRustTvApp {
                                 draw_trash_icon,
                             )
                             .clicked()
-                                && self.drawings.clear_symbol(&self.config.symbol)
                             {
-                                self.chart_state.selected_id = None;
-                                self.chart_state.edit_popup_id = None;
-                                self.drawings.save(&self.drawings_path);
+                                let symbol = self.config.symbol.clone();
+                                if self.active_drawings_mut().clear_symbol(&symbol) {
+                                    self.chart_state.selected_id = None;
+                                    self.chart_state.edit_popup_id = None;
+                                    if !self.replay.is_active() {
+                                        self.drawings.save(&self.drawings_path);
+                                    }
+                                }
                             }
                         });
                     });
@@ -3251,13 +3455,14 @@ impl eframe::App for MyRustTvApp {
             }
         }
 
-        // Global shortcuts for Symbol Search (Ctrl+K) & Settings (Ctrl+,)
+        // Global shortcuts for Symbol Search (Ctrl+K), Settings (Ctrl+,) & Glossary (Ctrl+G)
         if !ctx.wants_keyboard_input() {
-            let (open_search, open_settings) = ctx.input(|i| {
+            let (open_search, open_settings, toggle_glossary) = ctx.input(|i| {
                 let cmd = i.modifiers.ctrl || i.modifiers.command;
                 (
                     cmd && i.key_pressed(egui::Key::K),
                     cmd && i.key_pressed(egui::Key::Comma),
+                    cmd && i.key_pressed(egui::Key::G),
                 )
             });
             if open_search {
@@ -3268,6 +3473,13 @@ impl eframe::App for MyRustTvApp {
             if open_settings {
                 self.show_settings_modal = !self.show_settings_modal;
             }
+            if toggle_glossary {
+                self.glossary.open = !self.glossary.open;
+                if self.glossary.open {
+                    self.glossary.focus_search = true;
+                    self.show_trade_panels = false;
+                }
+            }
         }
 
         self.poll_market_events();
@@ -3275,6 +3487,61 @@ impl eframe::App for MyRustTvApp {
         self.poll_update_events();
         self.poll_exit_ip_events();
         self.flush_drawings_save_if_due(ctx);
+
+        let portrait = is_portrait_viewport(ctx);
+        let glossary_modal_open =
+            self.glossary.open && (portrait || ctx.screen_rect().width() < 760.0);
+        let modal_open = self.show_symbol_modal
+            || self.show_settings_modal
+            || self.tp_sl_modal.is_some()
+            || self.pending_confirm.is_some()
+            || glossary_modal_open;
+
+        // Replay keyboard shortcuts & autoplay tick
+        if !ctx.wants_keyboard_input() && !modal_open {
+            if self.replay.is_selecting() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.replay.cancel_selecting();
+            } else if self.replay.is_active() {
+                let (toggle_play, left, right, shift) = ctx.input(|i| {
+                    (
+                        i.key_pressed(egui::Key::Space),
+                        i.key_pressed(egui::Key::ArrowLeft),
+                        i.key_pressed(egui::Key::ArrowRight),
+                        i.modifiers.shift,
+                    )
+                });
+                let step_mag: isize = if shift { 5 } else { 1 };
+                if toggle_play {
+                    self.replay.toggle_play(&self.candles);
+                }
+                if right {
+                    let (_, reached_end) = self.replay.step_by(
+                        step_mag,
+                        &self.candles,
+                        &mut self.viewport,
+                        self.config.timeframe.interval_ms(),
+                    );
+                    if reached_end {
+                        self.set_toast(true, "已回放至最新 K 线".to_string());
+                    }
+                } else if left {
+                    self.replay.step_by(
+                        -step_mag,
+                        &self.candles,
+                        &mut self.viewport,
+                        self.config.timeframe.interval_ms(),
+                    );
+                }
+            }
+        }
+        if self.replay.tick_autoplay(
+            ctx,
+            &self.candles,
+            &mut self.viewport,
+            self.config.timeframe.interval_ms(),
+        ) {
+            self.set_toast(true, "已回放至最新 K 线".to_string());
+        }
 
         if let Some((_, _, t)) = &self.toast {
             let elapsed = t.elapsed();
@@ -3288,38 +3555,50 @@ impl eframe::App for MyRustTvApp {
         let palette = ThemePalette::from_mode(self.config.theme);
         self.render_top_bar(ctx, &palette);
         self.render_tool_rail(ctx, &palette);
-        self.render_trade_panels(ctx, &palette);
+        if !self.replay.is_active() {
+            self.render_trade_panels(ctx, &palette);
+        }
+        render_glossary_panel(ctx, &mut self.glossary, portrait, &palette);
 
         egui::CentralPanel::default()
             .frame(Frame::none())
             .show(ctx, |ui| {
-                if self.need_reset_view && !self.candles.is_empty() {
+                let replay_active = self.replay.is_active();
+                let replay_overlay = self.replay.chart_overlay(self.candles.len());
+                let visible_len = self.replay.visible_len(self.candles.len());
+                let chart_candles = &self.candles[..visible_len];
+
+                if self.need_reset_view && !chart_candles.is_empty() {
                     let mut tf =
                         ChartTransform::new(ui.available_rect_before_wrap(), self.viewport);
-                    tf.reset_view(&self.candles, self.config.timeframe.interval_ms());
+                    tf.reset_view(chart_candles, self.config.timeframe.interval_ms());
                     self.viewport = tf.viewport;
                     self.need_reset_view = false;
                 }
 
-                let block_shortcuts = self.show_symbol_modal
-                    || self.show_settings_modal
-                    || self.tp_sl_modal.is_some()
-                    || self.pending_confirm.is_some();
-                let chart_positions: &[PositionInfo] = if self.config.show_chart_positions {
-                    &self.positions
-                } else {
-                    &[]
-                };
-                let chart_orders: &[OpenOrder] = if self.config.show_chart_orders {
+                let block_shortcuts = modal_open || self.replay.is_selecting();
+                let chart_positions: &[PositionInfo] =
+                    if self.config.show_chart_positions && !replay_active {
+                        &self.positions
+                    } else {
+                        &[]
+                    };
+                let chart_orders: &[OpenOrder] = if self.config.show_chart_orders && !replay_active
+                {
                     &self.open_orders
                 } else {
                     &[]
+                };
+                let active_drawings: &mut DrawingStore = if replay_active {
+                    &mut self.replay.drawings
+                } else {
+                    &mut self.drawings
                 };
                 let out = render_chart(
                     ui,
                     &self.config.symbol,
                     self.config.timeframe,
-                    &self.candles,
+                    chart_candles,
                     &mut self.viewport,
                     &mut self.active_tool,
                     &mut self.config.magnet_enabled,
@@ -3335,13 +3614,14 @@ impl eframe::App for MyRustTvApp {
                     &self.status,
                     self.feed.server_time_offset_ms(),
                     block_shortcuts,
+                    replay_overlay,
                     chart_positions,
                     chart_orders,
-                    &mut self.drawings,
+                    active_drawings,
                     &mut self.chart_state,
                 );
 
-                if out.drawings_dirty {
+                if out.drawings_dirty && !replay_active {
                     self.schedule_drawings_save();
                 }
                 if out.config_dirty {
@@ -3357,6 +3637,133 @@ impl eframe::App for MyRustTvApp {
                             first.open_time - 1,
                             ctx.clone(),
                         );
+                    }
+                }
+                if let Some(picked_idx) = out.replay_picked_index {
+                    let warmup_short = self.replay.start_at_index(
+                        &self.candles,
+                        picked_idx,
+                        &mut self.config.ema,
+                        &mut self.show_trade_panels,
+                    );
+                    self.replay.align_viewport_to_cursor(
+                        &self.candles,
+                        &mut self.viewport,
+                        self.config.timeframe.interval_ms(),
+                    );
+                    self.chart_state.reset_transient();
+                    let msg = if warmup_short {
+                        "已进入回放（前序不足 20 根，EMA20 将在第 20 根起显示）"
+                    } else {
+                        "已进入 K 线回放（已自动开启 EMA20，画线独立隔离）"
+                    };
+                    self.set_toast(true, msg.to_string());
+                }
+                if let Some(plot_rect) = out.plot_rect {
+                    let replay_action = if self.replay.is_selecting() {
+                        render_selecting_banner(
+                            ctx,
+                            plot_rect,
+                            self.feed.loading_older,
+                            self.feed.no_more_older,
+                            &palette,
+                        )
+                    } else if self.replay.is_active() {
+                        render_replay_controls(
+                            ctx,
+                            plot_rect,
+                            &self.replay,
+                            &self.candles,
+                            self.config.ema.enabled,
+                            self.config.pa.enabled,
+                            out.touch_bottom_bar_visible,
+                            &palette,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(act) = replay_action {
+                        match act {
+                            ReplayControlAction::PickStart => {
+                                self.replay.begin_selecting(&self.candles);
+                                self.chart_state.reset_transient();
+                            }
+                            ReplayControlAction::StepBy(delta) => {
+                                let (_, reached_end) = self.replay.step_by(
+                                    delta,
+                                    &self.candles,
+                                    &mut self.viewport,
+                                    self.config.timeframe.interval_ms(),
+                                );
+                                if reached_end && delta > 0 {
+                                    self.set_toast(true, "已回放至最新 K 线".to_string());
+                                }
+                            }
+                            ReplayControlAction::TogglePlay => {
+                                self.replay.toggle_play(&self.candles);
+                            }
+                            ReplayControlAction::CycleSpeed => {
+                                self.replay.speed = self.replay.speed.next();
+                            }
+                            ReplayControlAction::JumpTo(idx) => {
+                                let reached_end = self.replay.jump_to(
+                                    idx,
+                                    &self.candles,
+                                    &mut self.viewport,
+                                    self.config.timeframe.interval_ms(),
+                                );
+                                if reached_end {
+                                    self.set_toast(true, "已回放至最新 K 线".to_string());
+                                }
+                            }
+                            ReplayControlAction::RandomStart => {
+                                if let Some(idx) = self.replay.pick_random_start(
+                                    &self.candles,
+                                    &mut self.config.ema,
+                                    &mut self.show_trade_panels,
+                                ) {
+                                    self.replay.align_viewport_to_cursor(
+                                        &self.candles,
+                                        &mut self.viewport,
+                                        self.config.timeframe.interval_ms(),
+                                    );
+                                    self.chart_state.reset_transient();
+                                    self.set_toast(
+                                        true,
+                                        format!("已随机跳转至第 {} 根 K 线开始盲测", idx + 1),
+                                    );
+                                } else {
+                                    self.set_toast(false, "历史 K 线数量不足".to_string());
+                                }
+                            }
+                            ReplayControlAction::ToggleEma => {
+                                if self.config.ema.enabled {
+                                    self.config.ema.enabled = false;
+                                } else {
+                                    self.config.ema.ensure_ema20_enabled();
+                                }
+                            }
+                            ReplayControlAction::TogglePa => {
+                                self.config.pa.enabled = !self.config.pa.enabled;
+                            }
+                            ReplayControlAction::LoadOlderHistory => {
+                                if let Some(first) = self.candles.first() {
+                                    self.feed.fetch_older(
+                                        self.config.symbol.clone(),
+                                        self.config.timeframe,
+                                        self.config.proxy_url.clone(),
+                                        first.open_time - 1,
+                                        ctx.clone(),
+                                    );
+                                }
+                            }
+                            ReplayControlAction::CancelSelecting => {
+                                self.replay.cancel_selecting();
+                            }
+                            ReplayControlAction::Exit => {
+                                self.exit_replay(Some("已退出回放模式，恢复实时行情"));
+                            }
+                        }
                     }
                 }
                 if let Some(tact) = out.trade_action {

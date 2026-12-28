@@ -473,6 +473,15 @@ pub struct DrawingStore {
 }
 
 impl DrawingStore {
+    pub fn new_empty() -> Self {
+        Self {
+            items: Vec::new(),
+            next_id: 1,
+            undo_stack: VecDeque::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
     pub fn load(path: &Path) -> Self {
         let items: Vec<Drawing> = load_json(path).unwrap_or_default();
         let next_id = items.iter().map(|d| d.id).max().unwrap_or(0) + 1;

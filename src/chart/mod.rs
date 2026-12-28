@@ -15,6 +15,7 @@ use crate::drawing::{
     snap_to_ohlc, Anchor, Drawing, DrawingKind, DrawingStore, DrawingStyle, HitPart, ToolKind,
 };
 use crate::model::{find_nearest_candle, format_price, Candle, ConnectionStatus, Timeframe};
+use crate::replay::ReplayChartOverlay;
 use crate::theme::{contrast_fg, CandleColorScheme, CandleStyle, ThemePalette};
 use crate::trading::{OpenOrder, PositionInfo};
 use crate::transform::{ChartTransform, Viewport};
@@ -132,6 +133,9 @@ pub struct ChartRenderOutput {
     pub drawings_dirty: bool,
     pub config_dirty: bool,
     pub trade_action: Option<ChartTradeAction>,
+    pub replay_picked_index: Option<usize>,
+    pub touch_bottom_bar_visible: bool,
+    pub plot_rect: Option<Rect>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -155,11 +159,14 @@ pub fn render_chart(
     status: &ConnectionStatus,
     server_time_offset_ms: i64,
     block_shortcuts: bool,
+    replay_overlay: Option<ReplayChartOverlay>,
     positions: &[PositionInfo],
     open_orders: &[OpenOrder],
     drawings: &mut DrawingStore,
     state: &mut ChartInteractionState,
 ) -> ChartRenderOutput {
+    let is_selecting_replay = matches!(replay_overlay, Some(ReplayChartOverlay::SelectingStart));
+    let is_replay_active = matches!(replay_overlay, Some(ReplayChartOverlay::Active { .. }));
     let mut out = ChartRenderOutput::default();
     let total_rect = ui.available_rect_before_wrap();
     if total_rect.width() < PRICE_AXIS_W + 40.0 || total_rect.height() < TIME_AXIS_H + 40.0 {
@@ -173,6 +180,7 @@ pub fn render_chart(
             total_rect.bottom() - TIME_AXIS_H,
         ),
     );
+    out.plot_rect = Some(plot_rect);
     let price_axis_rect = Rect::from_min_max(
         Pos2::new(plot_rect.right(), total_rect.top()),
         Pos2::new(total_rect.right(), plot_rect.bottom()),
@@ -469,31 +477,71 @@ pub fn render_chart(
     }
 
     if multi_touch.is_none() {
-        handle_plot_mouse(
-            &plot_resp,
-            plot_rect,
-            symbol,
-            tf,
-            interval_ms,
-            candles,
-            default_risk_usdt,
-            effective_shift,
-            raw_pointer_pos,
-            pointer_pos,
-            primary_pressed,
-            primary_released,
-            touch_ui,
-            positions,
-            open_orders,
-            &active_signal_plans,
-            &mut transform,
-            active_tool,
-            drawings,
-            state,
-            &resolve_anchor,
-            &mut snapped_ring,
-            &mut out,
-        );
+        if is_selecting_replay {
+            if plot_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            }
+            if plot_resp.dragged() {
+                let delta = plot_resp.drag_delta();
+                if delta != Vec2::ZERO {
+                    transform.pan(delta.x, delta.y);
+                    if transform.viewport.auto_fit_y {
+                        transform.fit_y_to_candles(candles);
+                    }
+                    if let Some(first) = candles.first() {
+                        if transform.viewport.t_min <= (first.open_time + interval_ms * 20) as f64 {
+                            out.need_older_history = true;
+                        }
+                    }
+                }
+            }
+            if plot_resp.clicked() && !candles.is_empty() {
+                if let Some(pos) = plot_resp.interact_pointer_pos() {
+                    let target_ts = transform.x_to_time(pos.x) as i64;
+                    let idx = match candles.binary_search_by_key(&target_ts, |c| c.open_time) {
+                        Ok(i) => i,
+                        Err(0) => 0,
+                        Err(i) if i >= candles.len() => candles.len() - 1,
+                        Err(i) => {
+                            if (candles[i].open_time - target_ts).abs()
+                                < (target_ts - candles[i - 1].open_time).abs()
+                            {
+                                i
+                            } else {
+                                i - 1
+                            }
+                        }
+                    };
+                    out.replay_picked_index = Some(idx);
+                }
+            }
+        } else {
+            handle_plot_mouse(
+                &plot_resp,
+                plot_rect,
+                symbol,
+                tf,
+                interval_ms,
+                candles,
+                default_risk_usdt,
+                effective_shift,
+                raw_pointer_pos,
+                pointer_pos,
+                primary_pressed,
+                primary_released,
+                touch_ui,
+                positions,
+                open_orders,
+                &active_signal_plans,
+                &mut transform,
+                active_tool,
+                drawings,
+                state,
+                &resolve_anchor,
+                &mut snapped_ring,
+                &mut out,
+            );
+        }
     }
 
     *viewport = transform.viewport;
@@ -618,30 +666,42 @@ pub fn render_chart(
                 4.0,
                 4.0,
             );
-            let now_ms = Local::now().timestamp_millis() + server_time_offset_ms;
-            let rem_secs = (last.close_time - now_ms).max(0) / 1000;
-            let countdown = if rem_secs >= 86_400 {
-                format!("{}d {:02}h", rem_secs / 86_400, (rem_secs % 86_400) / 3600)
-            } else if rem_secs >= 3600 {
-                format!(
-                    "{:02}:{:02}:{:02}",
-                    rem_secs / 3600,
-                    (rem_secs % 3600) / 60,
-                    rem_secs % 60
-                )
+            if is_replay_active {
+                draw_price_badge(
+                    painter,
+                    price_axis_rect,
+                    live_y,
+                    &format!("{}\n回放", format_price(last.close)),
+                    palette.accent,
+                    contrast_fg(palette.accent),
+                    28.0,
+                );
             } else {
-                format!("{:02}:{:02}", rem_secs / 60, rem_secs % 60)
-            };
-            draw_price_badge(
-                painter,
-                price_axis_rect,
-                live_y,
-                &format!("{}\n{}", format_price(last.close), countdown),
-                live_color,
-                contrast_fg(live_color),
-                28.0,
-            );
-            ui.ctx().request_repaint_after(Duration::from_secs(1));
+                let now_ms = Local::now().timestamp_millis() + server_time_offset_ms;
+                let rem_secs = (last.close_time - now_ms).max(0) / 1000;
+                let countdown = if rem_secs >= 86_400 {
+                    format!("{}d {:02}h", rem_secs / 86_400, (rem_secs % 86_400) / 3600)
+                } else if rem_secs >= 3600 {
+                    format!(
+                        "{:02}:{:02}:{:02}",
+                        rem_secs / 3600,
+                        (rem_secs % 3600) / 60,
+                        rem_secs % 60
+                    )
+                } else {
+                    format!("{:02}:{:02}", rem_secs / 60, rem_secs % 60)
+                };
+                draw_price_badge(
+                    painter,
+                    price_axis_rect,
+                    live_y,
+                    &format!("{}\n{}", format_price(last.close), countdown),
+                    live_color,
+                    contrast_fg(live_color),
+                    28.0,
+                );
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
+            }
         }
     }
 
@@ -738,10 +798,54 @@ pub fn render_chart(
         }
     }
 
+    // Replay cut-point preview (vertical dashed line + right-side dim mask)
+    if is_selecting_replay && !candles.is_empty() {
+        let preview_pos = pointer_pos
+            .filter(|p| plot_rect.contains(*p))
+            .unwrap_or_else(|| plot_rect.center());
+        let hover_ts = transform.x_to_time(preview_pos.x) as i64;
+        if let Some(c) = find_nearest_candle(candles, hover_ts) {
+            let cut_x = transform
+                .time_to_x(c.open_time as f64)
+                .clamp(plot_rect.left(), plot_rect.right());
+            let is_dark = palette.plot_bg.r() < 128;
+            let dim_rect = Rect::from_min_max(Pos2::new(cut_x, plot_rect.top()), plot_rect.max);
+            plot_painter.rect_filled(
+                dim_rect,
+                0.0,
+                Color32::from_rgba_unmultiplied(0, 0, 0, if is_dark { 105 } else { 42 }),
+            );
+            draw_dashed_segment(
+                &plot_painter,
+                Pos2::new(cut_x, plot_rect.top()),
+                Pos2::new(cut_x, plot_rect.bottom()),
+                Stroke::new(1.8_f32, palette.accent),
+                5.0,
+                4.0,
+            );
+            let lbl_g = plot_painter.layout_no_wrap(
+                "从此处开始回放".to_string(),
+                FontId::proportional(11.0),
+                contrast_fg(palette.accent),
+            );
+            let badge_sz = lbl_g.size() + Vec2::new(12.0, 6.0);
+            let bx = (cut_x - badge_sz.x * 0.5)
+                .clamp(plot_rect.left() + 6.0, plot_rect.right() - badge_sz.x - 6.0);
+            let badge_r = Rect::from_min_size(Pos2::new(bx, plot_rect.top() + 8.0), badge_sz);
+            plot_painter.rect_filled(badge_r, egui::Rounding::same(5.0), palette.accent);
+            plot_painter.galley(
+                badge_r.center() - lbl_g.size() * 0.5,
+                lbl_g,
+                contrast_fg(palette.accent),
+            );
+            draw_time_badge(painter, time_axis_rect, cut_x, c.open_time, palette);
+        }
+    }
+
     // Crosshair & Top-left OHLC HUD
     let mut hud_candle = candles.last().copied();
     if let Some(pos) = pointer_pos {
-        if plot_rect.contains(pos) {
+        if plot_rect.contains(pos) && !is_selecting_replay {
             let hover_ts = transform.x_to_time(pos.x) as i64;
             let (cross_x, cross_ts) = if let Some(c) = find_nearest_candle(candles, hover_ts) {
                 hud_candle = Some(c);
@@ -785,6 +889,7 @@ pub fn render_chart(
         symbol,
         tf,
         hud_candle,
+        is_replay_active,
         candle_colors,
         palette,
     );
@@ -871,8 +976,8 @@ pub fn render_chart(
         }
     }
 
-    if touch_ui && !candles.is_empty() {
-        render_touch_bars(
+    if touch_ui && !candles.is_empty() && !is_selecting_replay {
+        out.touch_bottom_bar_visible = render_touch_bars(
             ui.ctx(),
             plot_rect,
             symbol,
@@ -1464,7 +1569,7 @@ fn render_touch_bars(
     state: &mut ChartInteractionState,
     palette: &ThemePalette,
     out: &mut ChartRenderOutput,
-) {
+) -> bool {
     let pill_frame = egui::Frame::none()
         .fill(palette.panel_bg.linear_multiply(0.95))
         .stroke(Stroke::new(1.0_f32, palette.border_strong))
@@ -1535,21 +1640,21 @@ fn render_touch_bars(
                     });
                 });
             });
-        return;
+        return false;
     }
 
     let Some(sel_id) = state.selected_id else {
-        return;
+        return false;
     };
     if state.edit_popup_id.is_some() {
-        return;
+        return false;
     }
     let Some((cur_color, is_locked)) = drawings
         .get(sel_id)
         .filter(|d| d.is_visible_on(symbol, tf))
         .map(|d| (d.style.color, d.locked))
     else {
-        return;
+        return false;
     };
 
     let bar_pos = Pos2::new(
@@ -1675,6 +1780,7 @@ fn render_touch_bars(
                 });
             });
         });
+    true
 }
 
 fn hit_test_topmost(

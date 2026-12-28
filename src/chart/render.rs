@@ -624,21 +624,34 @@ pub fn draw_time_badge(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_ohlc_hud(
     painter: &egui::Painter,
     plot_rect: Rect,
     symbol: &str,
     tf: Timeframe,
     candle: Option<Candle>,
+    is_replay: bool,
     candle_colors: CandleColors,
     palette: &ThemePalette,
 ) -> Rect {
     // TradingView-style clean translucent legend row with colored OHLC values
     let title = format!("{symbol} · {} · Binance 永续", tf.as_str());
     let title_g = painter.layout_no_wrap(title, FontId::proportional(13.0), palette.text_primary);
+    let replay_g = is_replay.then(|| {
+        painter.layout_no_wrap(
+            "回放".to_string(),
+            FontId::proportional(10.5),
+            palette.active_text,
+        )
+    });
 
     let mut row_w = title_g.size().x;
     let mut row_h = title_g.size().y;
+    if let Some(ref rg) = replay_g {
+        row_w += 6.0 + rg.size().x + 10.0;
+        row_h = row_h.max(rg.size().y + 3.0);
+    }
     let mut segments: Vec<(std::sync::Arc<egui::Galley>, Color32, f32)> = Vec::new();
     let sep = 10.0_f32;
 
@@ -693,7 +706,20 @@ pub fn draw_ohlc_hud(
         title_g,
         palette.text_primary,
     );
-    x += title_w + sep;
+    x += title_w;
+    if let Some(rg) = replay_g {
+        x += 6.0;
+        let badge_w = rg.size().x + 10.0;
+        let badge_h = rg.size().y + 3.0;
+        let badge_r = Rect::from_min_size(
+            Pos2::new(x, cy - badge_h * 0.5),
+            Vec2::new(badge_w, badge_h),
+        );
+        painter.rect_filled(badge_r, Rounding::same(4.0), palette.active_fill);
+        painter.galley(badge_r.center() - rg.size() * 0.5, rg, palette.active_text);
+        x += badge_w;
+    }
+    x += sep;
 
     for (g, col, trail) in segments {
         let gw = g.size().x;
