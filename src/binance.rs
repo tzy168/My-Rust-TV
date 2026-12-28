@@ -31,11 +31,16 @@ pub(crate) fn ensure_tls_provider() {
 }
 
 pub(crate) const REST_BASE: &str = "https://fapi.binance.com";
-pub(crate) const WS_BASE: &str = "wss://fstream.binance.com/ws";
+// Binance 已于 2026-04-23 停用旧版 /ws 路由，拆分为 /market/ws（行情）与 /private/ws（账户）
+pub(crate) const MARKET_WS_BASE: &str = "wss://fstream.binance.com/market/ws";
+pub(crate) const PRIVATE_WS_BASE: &str = "wss://fstream.binance.com/private/ws";
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 // K 线推送约 250ms 一次，心跳收紧以便在移动网络静默断流时尽快重连
 const WS_PING_INTERVAL: Duration = Duration::from_secs(5);
+const WS_PING_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+// 仅靠 Pong 刷新连接活性会掩盖 K 线推送静默停滞，单独限制无行情数据超时
+const WS_DATA_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Deserialize)]
 struct WsKlineEvent<'a> {
@@ -206,9 +211,11 @@ where
     ctx.request_repaint();
 
     let mut ping_iv = tokio::time::interval(WS_PING_INTERVAL);
+    ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping_iv.tick().await;
     // 用墙钟计时：Android 息屏休眠期间单调时钟不前进，回到前台后需立刻判定连接已失效
     let mut last_rx = SystemTime::now();
+    let mut last_kline_rx = SystemTime::now();
 
     loop {
         tokio::select! {
@@ -216,8 +223,18 @@ where
                 if last_rx.elapsed().is_ok_and(|d| d >= WS_IDLE_TIMEOUT) {
                     return Err("WebSocket 心跳超时".to_string());
                 }
-                if let Err(e) = ws.send(Message::Ping(Vec::new())).await {
-                    return Err(format!("发送 WS 心跳失败: {e}"));
+                if last_kline_rx.elapsed().is_ok_and(|d| d >= WS_DATA_IDLE_TIMEOUT) {
+                    return Err("WebSocket 行情推送超时".to_string());
+                }
+                match tokio::time::timeout(
+                    WS_PING_SEND_TIMEOUT,
+                    ws.send(Message::Ping(Vec::new())),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => return Err(format!("发送 WS 心跳失败: {e}")),
+                    Err(_) => return Err("发送 WS 心跳超时".to_string()),
                 }
             }
             msg = ws.next() => {
@@ -225,6 +242,7 @@ where
                     Some(Ok(Message::Text(text))) => {
                         last_rx = SystemTime::now();
                         if let Some(candle) = parse_ws_kline(&text) {
+                            last_kline_rx = SystemTime::now();
                             let _ = tx.send(MarketEvent::CandleUpdate { request_id, candle });
                             ctx.request_repaint();
                         }
@@ -270,6 +288,7 @@ async fn connect_ws_via_http_proxy_inner(
     let mut tcp = TcpStream::connect((proxy_host, proxy_port))
         .await
         .map_err(|e| format!("连接代理 {proxy_host}:{proxy_port} 失败: {e}"))?;
+    let _ = tcp.set_nodelay(true);
 
     let auth_header = if !proxy.username().is_empty() || proxy.password().is_some() {
         let cred = format!("{}:{}", proxy.username(), proxy.password().unwrap_or(""));
@@ -439,7 +458,11 @@ impl BinanceFeed {
         ctx.request_repaint();
 
         let handle = self.rt.spawn(async move {
-            let ws_url = format!("{WS_BASE}/{}@kline_{}", symbol.to_lowercase(), tf.as_str());
+            let ws_url = format!(
+                "{MARKET_WS_BASE}/{}@kline_{}",
+                symbol.to_lowercase(),
+                tf.as_str()
+            );
             let mut backoff_secs = 2u64;
             let mut has_initial_history = false;
 
@@ -468,19 +491,21 @@ impl BinanceFeed {
                     }
                     Err(err) => {
                         crate::log_warn!("拉取 K 线失败 ({symbol} {}): {err}", tf.as_str());
-                        let _ = tx.send(MarketEvent::Status {
-                            request_id: req_id,
-                            status: ConnectionStatus::Error(err),
-                        });
-                        ctx.request_repaint();
-                        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-                        backoff_secs = (backoff_secs * 2).min(10);
-                        let _ = tx.send(MarketEvent::Status {
-                            request_id: req_id,
-                            status: ConnectionStatus::Connecting,
-                        });
-                        ctx.request_repaint();
-                        continue;
+                        if !has_initial_history {
+                            let _ = tx.send(MarketEvent::Status {
+                                request_id: req_id,
+                                status: ConnectionStatus::Error(err),
+                            });
+                            ctx.request_repaint();
+                            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                            backoff_secs = (backoff_secs * 2).min(10);
+                            let _ = tx.send(MarketEvent::Status {
+                                request_id: req_id,
+                                status: ConnectionStatus::Connecting,
+                            });
+                            ctx.request_repaint();
+                            continue;
+                        }
                     }
                 }
 
@@ -495,7 +520,7 @@ impl BinanceFeed {
                 } else {
                     match tokio::time::timeout(
                         WS_CONNECT_TIMEOUT,
-                        tokio_tungstenite::connect_async(&ws_url),
+                        tokio_tungstenite::connect_async_with_config(&ws_url, None, true),
                     )
                     .await
                     {

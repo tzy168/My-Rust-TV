@@ -2,7 +2,7 @@ pub mod protocol;
 pub use protocol::*;
 
 use crate::binance::{
-    build_http_client, connect_ws_via_http_proxy, normalize_proxy, REST_BASE, WS_BASE,
+    build_http_client, connect_ws_via_http_proxy, normalize_proxy, PRIVATE_WS_BASE, REST_BASE,
 };
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
@@ -713,7 +713,7 @@ impl TradingService {
                         continue;
                     }
                 };
-                let ws_url = format!("{WS_BASE}/{listen_key}");
+                let ws_url = format!("{PRIVATE_WS_BASE}/{listen_key}");
                 let res = if let Some(proxy) = normalize_proxy(&proxy_url) {
                     match connect_ws_via_http_proxy(&ws_url, &proxy).await {
                         Ok(ws) => {
