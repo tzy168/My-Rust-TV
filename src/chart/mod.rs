@@ -3,10 +3,13 @@ mod fvg;
 mod popup;
 mod price_action;
 mod render;
+mod smc;
+mod trade_plan;
 
 pub use ema::{EmaConfig, EmaLine, MAX_EMA_LINES};
 pub use fvg::{FvgConfig, FvgMitigationMode, FvgThresholdMode};
 pub use price_action::{PaSensitivity, PriceActionConfig};
+pub use smc::{SmcConfig, SmcSensitivity};
 
 use crate::drawing::{
     snap_to_ohlc, Anchor, Drawing, DrawingKind, DrawingStore, DrawingStyle, HitPart, ToolKind,
@@ -17,10 +20,11 @@ use crate::trading::{OpenOrder, PositionInfo};
 use crate::transform::{ChartTransform, Viewport};
 use chrono::Local;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use ema::{draw_ema_hud, draw_ema_lines};
-use fvg::draw_fvg_zones;
+use fvg::{draw_fvg_zones, FvgCache};
 use popup::render_drawing_popup;
 use price_action::{draw_price_action, PriceActionCache};
 use render::{
@@ -28,6 +32,8 @@ use render::{
     draw_ohlc_hud, draw_price_badge, draw_price_grid_and_axis, draw_single_drawing,
     draw_time_badge, draw_time_grid_and_axis, order_cancel_btn_rect, position_close_btn_rect,
 };
+use smc::{draw_smc, SmcCache};
+use trade_plan::{SignalPlanKey, SignalTradePlan};
 
 const PRICE_AXIS_W: f32 = 78.0;
 const TIME_AXIS_H: f32 = 26.0;
@@ -80,6 +86,7 @@ pub enum ChartTradeAction {
 #[derive(Default)]
 pub struct ChartInteractionState {
     pub selected_id: Option<u64>,
+    selected_signal_plan: Option<SignalPlanKey>,
     pub edit_popup_id: Option<u64>,
     pub edit_popup_pos: Pos2,
     edit_popup_ts_ms: i64,
@@ -92,12 +99,15 @@ pub struct ChartInteractionState {
     measure_press_pos: Option<Pos2>,
     horizontal_lock: bool,
     touch_mode: bool,
+    fvg_cache: FvgCache,
     pa_cache: PriceActionCache,
+    smc_cache: SmcCache,
 }
 
 impl ChartInteractionState {
     pub fn reset_transient(&mut self) {
         self.selected_id = None;
+        self.selected_signal_plan = None;
         self.edit_popup_id = None;
         self.placing = None;
         self.dragging = None;
@@ -140,6 +150,7 @@ pub fn render_chart(
     fvg_config: &FvgConfig,
     ema_config: &EmaConfig,
     pa_config: &PriceActionConfig,
+    smc_config: &SmcConfig,
     palette: &ThemePalette,
     status: &ConnectionStatus,
     server_time_offset_ms: i64,
@@ -428,6 +439,35 @@ pub fn render_chart(
         }
     }
 
+    // 预取当前活跃的策略盈亏比框（经缓存 O(1)，供点击选中展开详情用；不可删除）
+    let active_signal_plans: [Option<SignalTradePlan>; 2] = [
+        if smc_config.enabled && smc_config.show_trade_plan && candles.len() >= 12 {
+            state
+                .smc_cache
+                .get_or_compute(candles, smc_config, fvg_config)
+                .latest_plan
+        } else {
+            None
+        },
+        if pa_config.enabled && pa_config.show_trade_plan && candles.len() >= 10 {
+            state
+                .pa_cache
+                .get_or_compute(candles, pa_config)
+                .latest_plan
+        } else {
+            None
+        },
+    ];
+    if let Some(sel_key) = state.selected_signal_plan {
+        let still_exists = active_signal_plans
+            .iter()
+            .flatten()
+            .any(|p| p.key() == sel_key);
+        if !still_exists {
+            state.selected_signal_plan = None;
+        }
+    }
+
     if multi_touch.is_none() {
         handle_plot_mouse(
             &plot_resp,
@@ -445,6 +485,7 @@ pub fn render_chart(
             touch_ui,
             positions,
             open_orders,
+            &active_signal_plans,
             &mut transform,
             active_tool,
             drawings,
@@ -517,6 +558,7 @@ pub fn render_chart(
             &transform,
             interval_ms,
             fvg_config,
+            &mut state.fvg_cache,
             palette,
         );
         draw_candles_and_volume(
@@ -530,6 +572,7 @@ pub fn render_chart(
             palette,
         );
         let ema_series = draw_ema_lines(&plot_painter, candles, &transform, ema_config);
+        let mut signal_slots: HashMap<(i64, bool), usize> = HashMap::new();
         draw_price_action(
             &plot_painter,
             plot_rect,
@@ -538,6 +581,21 @@ pub fn render_chart(
             interval_ms,
             pa_config,
             &mut state.pa_cache,
+            state.selected_signal_plan,
+            &mut signal_slots,
+            palette,
+        );
+        draw_smc(
+            &plot_painter,
+            plot_rect,
+            candles,
+            &transform,
+            interval_ms,
+            smc_config,
+            fvg_config,
+            &mut state.smc_cache,
+            state.selected_signal_plan,
+            &mut signal_slots,
             palette,
         );
         ema_series
@@ -875,6 +933,7 @@ fn handle_shortcuts(
         state.cancel_placing();
         state.measure = None;
         state.selected_id = None;
+        state.selected_signal_plan = None;
         state.edit_popup_id = None;
         *active_tool = ToolKind::Cursor;
     }
@@ -1039,6 +1098,7 @@ fn handle_plot_mouse(
     touch_ui: bool,
     positions: &[PositionInfo],
     open_orders: &[OpenOrder],
+    signal_plans: &[Option<SignalTradePlan>],
     transform: &mut ChartTransform,
     active_tool: &mut ToolKind,
     drawings: &mut DrawingStore,
@@ -1193,7 +1253,10 @@ fn handle_plot_mouse(
         }
     }
 
-    if plot_resp.double_clicked() && *active_tool == ToolKind::Cursor && state.selected_id.is_none()
+    if plot_resp.double_clicked()
+        && *active_tool == ToolKind::Cursor
+        && state.selected_id.is_none()
+        && state.selected_signal_plan.is_none()
     {
         transform.reset_view(candles, interval_ms);
     }
@@ -1208,8 +1271,21 @@ fn handle_plot_mouse(
                 return;
             }
             state.measure = None;
-            state.selected_id =
-                hit_test_topmost(drawings, symbol, tf, pos, transform).map(|(id, _)| id);
+            if let Some((id, _)) = hit_test_topmost(drawings, symbol, tf, pos, transform) {
+                state.selected_id = Some(id);
+                state.selected_signal_plan = None;
+            } else {
+                state.selected_id = None;
+                let hit_plan = signal_plans
+                    .iter()
+                    .flatten()
+                    .find(|p| p.hit_test(pos, plot_rect, transform, interval_ms, touch_ui))
+                    .map(|p| p.key());
+                state.selected_signal_plan = match hit_plan {
+                    Some(key) if state.selected_signal_plan == Some(key) => None,
+                    other => other,
+                };
+            }
         }
     }
 
@@ -1243,6 +1319,14 @@ fn handle_plot_mouse(
                 plot_resp
                     .ctx
                     .set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            } else if signal_plans
+                .iter()
+                .flatten()
+                .any(|p| p.hit_test(pos, plot_rect, transform, interval_ms, touch_ui))
+            {
+                plot_resp
+                    .ctx
+                    .set_cursor_icon(egui::CursorIcon::PointingHand);
             }
         }
     }

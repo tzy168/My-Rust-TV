@@ -71,6 +71,9 @@ pub enum FvgZoneKind {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FvgZone {
     pub kind: FvgZoneKind,
+    pub start_idx: usize,
+    pub created_idx: usize,
+    pub end_idx: usize,
     pub start_time: i64,
     pub end_time: i64,
     pub top: f64,
@@ -78,18 +81,74 @@ pub struct FvgZone {
     pub filled: bool,
 }
 
-/// 扫描 K 线序列，识别看涨 / 看跌 FVG 及可选的 IFVG（反转公允价值缺口）。
-/// - FVG：第 3 根 K 线与第 1 根 K 线间无重叠形成缺口；完全回补后停止延伸。
-/// - IFVG：当后续 K 线收盘实体突破原 FVG 远端边界时，原 FVG 极性反转生成 IFVG，
-///   直至后续 K 线收盘反向突破其远端边界后停止延伸。
-pub fn detect_fvgs(candles: &[Candle], config: &FvgConfig) -> Vec<FvgZone> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FvgCacheKey {
+    len: usize,
+    first_time: i64,
+    last_time: i64,
+    last_open: u64,
+    last_high: u64,
+    last_low: u64,
+    last_close: u64,
+    show_ifvg: bool,
+    show_filled: bool,
+    mitigation_mode: FvgMitigationMode,
+    threshold: FvgThresholdMode,
+    max_fvg: usize,
+    max_ifvg: usize,
+}
+
+#[derive(Default)]
+pub struct FvgCache {
+    key: Option<FvgCacheKey>,
+    zones: Vec<FvgZone>,
+}
+
+impl FvgCache {
+    pub fn get_or_compute(&mut self, candles: &[Candle], config: &FvgConfig) -> &[FvgZone] {
+        let Some((first, last)) = candles.first().zip(candles.last()) else {
+            self.key = None;
+            self.zones.clear();
+            return &self.zones;
+        };
+        let next_key = FvgCacheKey {
+            len: candles.len(),
+            first_time: first.open_time,
+            last_time: last.open_time,
+            last_open: last.open.to_bits(),
+            last_high: last.high.to_bits(),
+            last_low: last.low.to_bits(),
+            last_close: last.close.to_bits(),
+            show_ifvg: config.show_ifvg,
+            show_filled: config.show_filled,
+            mitigation_mode: config.mitigation_mode,
+            threshold: config.threshold,
+            max_fvg: config.max_fvg,
+            max_ifvg: config.max_ifvg,
+        };
+        if self.key != Some(next_key) {
+            self.zones = detect_fvgs(candles, config);
+            self.key = Some(next_key);
+        }
+        &self.zones
+    }
+}
+
+/// 扫描 K 线序列并返回完整 FVG / IFVG 列表（不做显示数量裁剪，供图表渲染与 ICT/SMC 引擎复用）。
+pub(crate) fn scan_fvgs_all(
+    candles: &[Candle],
+    mitigation_mode: FvgMitigationMode,
+    threshold: FvgThresholdMode,
+    include_ifvg: bool,
+) -> Vec<FvgZone> {
     if candles.len() < 3 {
         return Vec::new();
     }
 
-    let last_time = candles.last().unwrap().open_time;
-    let use_wick = config.mitigation_mode == FvgMitigationMode::Wick;
-    let atr_mult = config.threshold.atr_multiplier();
+    let last_idx = candles.len() - 1;
+    let last_time = candles[last_idx].open_time;
+    let use_wick = mitigation_mode == FvgMitigationMode::Wick;
+    let atr_mult = threshold.atr_multiplier();
     let mut atr = 0.0_f64;
 
     let mut zones: Vec<FvgZone> = Vec::new();
@@ -145,13 +204,14 @@ pub fn detect_fvgs(candles: &[Candle], config: &FvgConfig) -> Vec<FvgZone> {
             };
             if filled {
                 z.filled = true;
+                z.end_idx = i;
                 z.end_time = c.open_time;
                 active_fvgs.swap_remove(idx);
             }
         }
 
         // 2. 检查未失效 IFVG 是否被反向收盘突破
-        if config.show_ifvg {
+        if include_ifvg {
             let mut idx = active_ifvgs.len();
             while idx > 0 {
                 idx -= 1;
@@ -164,6 +224,7 @@ pub fn detect_fvgs(candles: &[Candle], config: &FvgConfig) -> Vec<FvgZone> {
                 };
                 if invalidated {
                     z.filled = true;
+                    z.end_idx = i;
                     z.end_time = c.open_time;
                     active_ifvgs.swap_remove(idx);
                 }
@@ -184,6 +245,9 @@ pub fn detect_fvgs(candles: &[Candle], config: &FvgConfig) -> Vec<FvgZone> {
                     let new_idx = zones.len();
                     zones.push(FvgZone {
                         kind: ifvg_kind,
+                        start_idx: i,
+                        created_idx: i,
+                        end_idx: last_idx,
                         start_time: c.open_time,
                         end_time: last_time,
                         top,
@@ -211,6 +275,9 @@ pub fn detect_fvgs(candles: &[Candle], config: &FvgConfig) -> Vec<FvgZone> {
                 let zi = zones.len();
                 zones.push(FvgZone {
                     kind,
+                    start_idx: i - 2,
+                    created_idx: i,
+                    end_idx: last_idx,
                     start_time: c0.open_time,
                     end_time: last_time,
                     top,
@@ -218,12 +285,27 @@ pub fn detect_fvgs(candles: &[Candle], config: &FvgConfig) -> Vec<FvgZone> {
                     filled: false,
                 });
                 active_fvgs.push(zi);
-                if config.show_ifvg {
+                if include_ifvg {
                     pending_inversions.push(zi);
                 }
             }
         }
     }
+
+    zones
+}
+
+/// 扫描 K 线序列，识别看涨 / 看跌 FVG 及可选的 IFVG（反转公允价值缺口）。
+/// - FVG：第 3 根 K 线与第 1 根 K 线间无重叠形成缺口；完全回补后停止延伸。
+/// - IFVG：当后续 K 线收盘实体突破原 FVG 远端边界时，原 FVG 极性反转生成 IFVG，
+///   直至后续 K 线收盘反向突破其远端边界后停止延伸。
+pub fn detect_fvgs(candles: &[Candle], config: &FvgConfig) -> Vec<FvgZone> {
+    let zones = scan_fvgs_all(
+        candles,
+        config.mitigation_mode,
+        config.threshold,
+        config.show_ifvg,
+    );
 
     // 仅保留最近的 FVG / IFVG，避免历史缺口铺满屏幕
     let max_fvg = config.max_fvg.max(1);
@@ -266,6 +348,7 @@ fn zone_label(kind: FvgZoneKind) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_fvg_zones(
     painter: &egui::Painter,
     plot_rect: Rect,
@@ -273,13 +356,14 @@ pub fn draw_fvg_zones(
     transform: &ChartTransform,
     interval_ms: i64,
     config: &FvgConfig,
+    cache: &mut FvgCache,
     palette: &ThemePalette,
 ) {
     if !config.enabled || candles.len() < 3 {
         return;
     }
 
-    let zones = detect_fvgs(candles, config);
+    let zones = cache.get_or_compute(candles, config);
     if zones.is_empty() {
         return;
     }
@@ -291,7 +375,7 @@ pub fn draw_fvg_zones(
     let active_ext_ms = interval_ms as f64;
     let is_dark = palette.plot_bg.r() < 128;
 
-    for z in &zones {
+    for z in zones {
         let end_t = if z.filled {
             z.end_time as f64
         } else {

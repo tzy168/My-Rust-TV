@@ -1,4 +1,4 @@
-use crate::chart::{EmaConfig, FvgConfig, PriceActionConfig};
+use crate::chart::{EmaConfig, FvgConfig, PriceActionConfig, SmcConfig};
 use crate::theme::{CandleColorScheme, CandleStyle, ThemeMode};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -171,6 +171,7 @@ pub struct AppConfig {
     pub fvg: FvgConfig,
     pub ema: EmaConfig,
     pub pa: PriceActionConfig,
+    pub smc: SmcConfig,
 }
 
 impl Default for AppConfig {
@@ -200,6 +201,7 @@ impl Default for AppConfig {
             fvg: FvgConfig::default(),
             ema: EmaConfig::default(),
             pa: PriceActionConfig::default(),
+            smc: SmcConfig::default(),
         }
     }
 }
@@ -439,6 +441,10 @@ mod tests {
         assert!(!cfg.pa.enabled);
         assert!(cfg.pa.ema_filter);
         assert!(cfg.pa.show_gap_bar);
+        assert!(!cfg.smc.enabled);
+        assert!(cfg.smc.show_ict_2022);
+        assert!(cfg.smc.show_ifvg_reversal);
+        assert!(!cfg.smc.killzone_filter);
         assert!(cfg.show_chart_positions);
         assert!(cfg.show_chart_orders);
         assert_eq!(cfg.screen_orientation, ScreenOrientation::Auto);

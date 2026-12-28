@@ -1,7 +1,7 @@
 use crate::binance::{spawn_exit_ip_check, BinanceFeed, ExitIpState};
 use crate::chart::{
     render_chart, ChartInteractionState, ChartTradeAction, EmaLine, FvgMitigationMode,
-    FvgThresholdMode, PaSensitivity, MAX_EMA_LINES,
+    FvgThresholdMode, PaSensitivity, SmcSensitivity, MAX_EMA_LINES,
 };
 use crate::clipboard::copy_text;
 use crate::drawing::{DrawingStore, ToolKind};
@@ -74,6 +74,7 @@ enum IndicatorSection {
     Fvg,
     Ema,
     Pa,
+    Smc,
 }
 
 fn indicator_section_header(
@@ -770,17 +771,19 @@ impl MyRustTvApp {
 
         toolbar_divider(ui, palette);
 
-        // Unified Indicators (FVG / EMA / PA) + Chart Overlays dropdown menu
+        // Unified Indicators (FVG / EMA / PA / ICT) + Chart Overlays dropdown menu
         let active_indicators = usize::from(self.config.fvg.enabled)
             + usize::from(self.config.ema.enabled)
-            + usize::from(self.config.pa.enabled);
+            + usize::from(self.config.pa.enabled)
+            + usize::from(self.config.smc.enabled);
         let ind_menu_id = ui.make_persistent_id("indicators_menu");
         let ind_open = ui.memory(|m| m.is_popup_open(ind_menu_id));
         let ind_label = match active_indicators {
             0 => "指标",
             1 => "指标 · 1",
             2 => "指标 · 2",
-            _ => "指标 · 3",
+            3 => "指标 · 3",
+            _ => "指标 · 4",
         };
         let ind_galley = ui.painter().layout_no_wrap(
             ind_label.to_string(),
@@ -823,7 +826,7 @@ impl MyRustTvApp {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         let iresp = iresp.on_hover_ui(|ui| {
-            let mut active = Vec::with_capacity(3);
+            let mut active = Vec::with_capacity(4);
             if self.config.fvg.enabled {
                 active.push("FVG");
             }
@@ -833,8 +836,11 @@ impl MyRustTvApp {
             if self.config.pa.enabled {
                 active.push("PA");
             }
+            if self.config.smc.enabled {
+                active.push("ICT");
+            }
             if active.is_empty() {
-                ui.label("图表指标与显示（FVG / EMA / PA / 持仓挂单）");
+                ui.label("图表指标与显示（FVG / EMA / PA / ICT / 持仓挂单）");
             } else {
                 ui.label(format!("图表指标（已启用：{}）", active.join(" · ")));
             }
@@ -1189,7 +1195,7 @@ impl MyRustTvApp {
                                     ui.horizontal(|ui| {
                                         ui.add_space(18.0);
                                         ui.label(
-                                            RichText::new("盈亏比按前高/前低/等距自动计算")
+                                            RichText::new("盈亏比按前高/前低/等距自动计算，点击框体查看详情")
                                                 .size(10.5)
                                                 .color(palette.text_muted),
                                         );
@@ -1251,6 +1257,176 @@ impl MyRustTvApp {
                                             Vec2::new(42.0, 22.0),
                                             egui::DragValue::new(&mut self.config.pa.max_bo_bp)
                                                 .range(1..=20)
+                                                .speed(0.2),
+                                        )
+                                        .changed();
+                                });
+                            });
+                        }
+
+                        // ICT / SMC 买卖点信号
+                        let smc_expanded = self.expanded_indicator == Some(IndicatorSection::Smc);
+                        let (toggled, clicked) = indicator_section_header(
+                            ui,
+                            ctx,
+                            &mut self.config.smc.enabled,
+                            "ICT / SMC 信号",
+                            smc_expanded,
+                            palette,
+                        );
+                        changed |= toggled;
+                        if clicked {
+                            self.expanded_indicator = if smc_expanded {
+                                None
+                            } else {
+                                Some(IndicatorSection::Smc)
+                            };
+                        }
+                        if self.expanded_indicator == Some(IndicatorSection::Smc) {
+                            detail_frame.show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let fvg_ready =
+                                    self.config.fvg.enabled && self.config.fvg.show_ifvg;
+                                if !fvg_ready {
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .small_button("同时显示 FVG / IFVG 缺口")
+                                            .on_hover_text(
+                                                "开启 FVG 与 IFVG 区域绘制，便于直观对照 2022 与 IFVG 信号",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.config.fvg.enabled = true;
+                                            self.config.fvg.show_ifvg = true;
+                                            changed = true;
+                                        }
+                                    });
+                                    ui.add_space(2.0);
+                                }
+                                changed |= ui
+                                    .checkbox(
+                                        &mut self.config.smc.show_ict_2022,
+                                        "ICT 2022 (Sweep+MSS+FVG)",
+                                    )
+                                    .on_hover_text(
+                                        "流动性扫荡后结构转变并产生位移 FVG，回踩 FVG 企稳确认",
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(
+                                        &mut self.config.smc.show_ifvg_reversal,
+                                        "IFVG 反转 (Sweep+IFVG)",
+                                    )
+                                    .on_hover_text(
+                                        "流动性扫荡后反向收盘穿透对侧 FVG 翻转成 IFVG 触发反转信号",
+                                    )
+                                    .changed();
+                                ui.separator();
+                                changed |= ui
+                                    .checkbox(
+                                        &mut self.config.smc.show_structure,
+                                        "显示结构突破 (BOS / MSS)",
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(
+                                        &mut self.config.smc.show_sweep,
+                                        "显示流动性扫荡 (Sweep)",
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(
+                                        &mut self.config.smc.premium_discount_filter,
+                                        "折价 / 溢价区过滤 (50%)",
+                                    )
+                                    .on_hover_text(
+                                        "仅在位移腿折价区做多、溢价区做空，减少追高杀跌",
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(
+                                        &mut self.config.smc.killzone_filter,
+                                        "Killzone 时段过滤 (伦/纽盘)",
+                                    )
+                                    .on_hover_text(
+                                        "仅在伦敦盘 (07-10 UTC) 与纽约盘 (12-15:30 / 18-20:30 UTC) 触发信号",
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(
+                                        &mut self.config.smc.show_trade_plan,
+                                        "显示参考入场 / 止损 / DOL 目标",
+                                    )
+                                    .on_hover_text(
+                                        "自动锁定对侧外部流动性或 FVG 目标位，点击框体查看详情",
+                                    )
+                                    .changed();
+                                if self.config.smc.show_trade_plan {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(18.0);
+                                        ui.label(
+                                            RichText::new("按对侧流动性 (DOL) 自动测算，点击框体查看详情")
+                                                .size(10.5)
+                                                .color(palette.text_muted),
+                                        );
+                                    });
+                                }
+                                ui.separator();
+                                ui.label(
+                                    RichText::new("过滤强度 (ATR · 适用 5m/15m/1h)")
+                                        .size(11.0)
+                                        .color(palette.text_secondary),
+                                );
+                                ui.horizontal(|ui| {
+                                    for (mode, label) in [
+                                        (SmcSensitivity::Relaxed, "宽松"),
+                                        (SmcSensitivity::Standard, "标准"),
+                                        (SmcSensitivity::Strict, "严格"),
+                                    ] {
+                                        if ui
+                                            .selectable_label(
+                                                self.config.smc.sensitivity == mode,
+                                                label,
+                                            )
+                                            .clicked()
+                                            && self.config.smc.sensitivity != mode
+                                        {
+                                            self.config.smc.sensitivity = mode;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new("最大显示数量")
+                                        .size(11.0)
+                                        .color(palette.text_secondary),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("结构")
+                                            .size(11.0)
+                                            .color(palette.text_secondary),
+                                    );
+                                    changed |= ui
+                                        .add_sized(
+                                            Vec2::new(42.0, 22.0),
+                                            egui::DragValue::new(&mut self.config.smc.max_structures)
+                                                .range(2..=24)
+                                                .speed(0.2),
+                                        )
+                                        .changed();
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new("信号")
+                                            .size(11.0)
+                                            .color(palette.text_secondary),
+                                    );
+                                    changed |= ui
+                                        .add_sized(
+                                            Vec2::new(42.0, 22.0),
+                                            egui::DragValue::new(&mut self.config.smc.max_signals)
+                                                .range(2..=30)
                                                 .speed(0.2),
                                         )
                                         .changed();
@@ -3154,6 +3330,7 @@ impl eframe::App for MyRustTvApp {
                     &self.config.fvg,
                     &self.config.ema,
                     &self.config.pa,
+                    &self.config.smc,
                     &palette,
                     &self.status,
                     self.feed.server_time_offset_ms(),

@@ -1,7 +1,10 @@
 use crate::chart::ema::compute_ema;
 use crate::chart::render::draw_dashed_segment;
-use crate::model::{format_price, Candle};
-use crate::theme::{contrast_fg, ThemePalette};
+use crate::chart::trade_plan::{
+    draw_signal_trade_plan, SignalPlanKey, SignalPlanSource, SignalTradePlan, TradePlanStatus,
+};
+use crate::model::Candle;
+use crate::theme::ThemePalette;
 use crate::transform::ChartTransform;
 use egui::{Color32, FontId, Pos2, Rect, Rounding, Shape, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
@@ -222,26 +225,24 @@ pub struct GapBarSignal {
     pub status: GapBarStatus,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TradePlanStatus {
-    Active,
-    TargetHit,
-    Stopped,
-}
+pub type PaTradePlan = SignalTradePlan;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PaTradePlan {
-    pub label: &'static str,
-    pub target_reason: &'static str,
-    pub is_long: bool,
-    pub signal_time: i64,
-    pub end_time: i64,
-    pub entry: f64,
-    pub stop: f64,
-    pub target: f64,
-    pub rr_ratio: f64,
-    pub quality: u8,
-    pub status: TradePlanStatus,
+fn pa_strategy_badge(label: &'static str) -> &'static str {
+    match label {
+        "20GB" => "PA · 20GB",
+        "20GB+H2" => "PA · 20GB+H2",
+        "20GB+L2" => "PA · 20GB+L2",
+        "20GB+BP" => "PA · 20GB+BP",
+        "20GB+共振" => "PA · 共振",
+        "H2·E" => "PA · H2·E",
+        "H2" => "PA · H2",
+        "L2·E" => "PA · L2·E",
+        "L2" => "PA · L2",
+        "BP" => "PA · BP",
+        "H2+BP" => "PA · H2+BP",
+        "L2+BP" => "PA · L2+BP",
+        _ => "PA",
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1612,7 +1613,9 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                     }
                 };
                 if keep {
-                    analysis.latest_plan = Some(PaTradePlan {
+                    analysis.latest_plan = Some(SignalTradePlan {
+                        source: SignalPlanSource::Pa,
+                        strategy_badge: pa_strategy_badge(cand.label),
                         label: cand.label,
                         target_reason,
                         is_long: cand.is_long,
@@ -1636,219 +1639,8 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
     analysis
 }
 
-fn draw_plan_tag(
-    painter: &egui::Painter,
-    anchor_x: f32,
-    y: f32,
-    text: &str,
-    bg: Color32,
-    plot_rect: Rect,
-) {
-    if y < plot_rect.top() + 8.0 || y > plot_rect.bottom() - 8.0 {
-        return;
-    }
-    let galley = painter.layout_no_wrap(
-        text.to_string(),
-        FontId::proportional(10.0),
-        Color32::PLACEHOLDER,
-    );
-    let w = galley.size().x + 10.0;
-    let h = 15.5_f32;
-    let right = anchor_x.min(plot_rect.right() - 4.0);
-    let left = (right - w).max(plot_rect.left() + 4.0);
-    let rect = Rect::from_min_size(Pos2::new(left, y - h * 0.5), Vec2::new(w, h));
-    painter.rect_filled(rect, Rounding::same(3.0), bg);
-    painter.galley(
-        Pos2::new(
-            rect.center().x - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
-        ),
-        galley,
-        contrast_fg(bg),
-    );
-}
-
 #[allow(clippy::too_many_arguments)]
-fn draw_trade_plan_overlay(
-    painter: &egui::Painter,
-    plot_rect: Rect,
-    transform: &ChartTransform,
-    interval_ms: i64,
-    plan: &PaTradePlan,
-    is_dark: bool,
-    palette: &ThemePalette,
-) {
-    let ext_bars = if plan.status == TradePlanStatus::Active {
-        5.0
-    } else {
-        1.5
-    };
-    let end_t = plan.end_time as f64 + interval_ms as f64 * ext_bars;
-    let start_t = plan.signal_time as f64;
-    if end_t < transform.viewport.t_min || start_t > transform.viewport.t_max {
-        return;
-    }
-
-    let x1 = transform.time_to_x(start_t).max(plot_rect.left());
-    let x2 = transform.time_to_x(end_t).min(plot_rect.right());
-    if x2 <= x1 + 4.0 {
-        return;
-    }
-
-    let y_entry = transform.price_to_y(plan.entry);
-    let y_stop = transform.price_to_y(plan.stop);
-    let y_target = transform.price_to_y(plan.target);
-
-    let (tp_alpha, sl_alpha, line_alpha) = if plan.status == TradePlanStatus::Active {
-        let bonus = if plan.quality >= 3 {
-            6u8
-        } else if plan.quality == 2 {
-            2u8
-        } else {
-            0u8
-        };
-        if is_dark {
-            (24u8 + bonus, 22u8, 200u8 + bonus * 2)
-        } else {
-            (20u8 + bonus, 18u8, 210u8 + bonus * 2)
-        }
-    } else if is_dark {
-        (13u8, 12u8, 130u8)
-    } else {
-        (12u8, 11u8, 135u8)
-    };
-
-    let tp_rect = Rect::from_min_max(
-        Pos2::new(x1, y_entry.min(y_target)),
-        Pos2::new(x2, y_entry.max(y_target)),
-    )
-    .intersect(plot_rect);
-    if tp_rect.is_positive() {
-        painter.rect_filled(
-            tp_rect,
-            0.0,
-            Color32::from_rgba_unmultiplied(
-                palette.bull.r(),
-                palette.bull.g(),
-                palette.bull.b(),
-                tp_alpha,
-            ),
-        );
-    }
-
-    let sl_rect = Rect::from_min_max(
-        Pos2::new(x1, y_entry.min(y_stop)),
-        Pos2::new(x2, y_entry.max(y_stop)),
-    )
-    .intersect(plot_rect);
-    if sl_rect.is_positive() {
-        painter.rect_filled(
-            sl_rect,
-            0.0,
-            Color32::from_rgba_unmultiplied(
-                palette.bear.r(),
-                palette.bear.g(),
-                palette.bear.b(),
-                sl_alpha,
-            ),
-        );
-    }
-
-    let tp_col = Color32::from_rgba_unmultiplied(
-        palette.bull.r(),
-        palette.bull.g(),
-        palette.bull.b(),
-        line_alpha,
-    );
-    let sl_col = Color32::from_rgba_unmultiplied(
-        palette.bear.r(),
-        palette.bear.g(),
-        palette.bear.b(),
-        line_alpha,
-    );
-    let entry_col = Color32::from_rgba_unmultiplied(
-        palette.accent.r(),
-        palette.accent.g(),
-        palette.accent.b(),
-        line_alpha,
-    );
-
-    if y_target >= plot_rect.top() && y_target <= plot_rect.bottom() {
-        painter.line_segment(
-            [Pos2::new(x1, y_target), Pos2::new(x2, y_target)],
-            Stroke::new(1.0_f32, tp_col),
-        );
-    }
-    if y_stop >= plot_rect.top() && y_stop <= plot_rect.bottom() {
-        painter.line_segment(
-            [Pos2::new(x1, y_stop), Pos2::new(x2, y_stop)],
-            Stroke::new(1.0_f32, sl_col),
-        );
-    }
-    if y_entry >= plot_rect.top() && y_entry <= plot_rect.bottom() {
-        draw_dashed_segment(
-            painter,
-            Pos2::new(x1, y_entry),
-            Pos2::new(x2, y_entry),
-            Stroke::new(1.0_f32, entry_col),
-            4.0,
-            3.0,
-        );
-    }
-
-    // 价位标签（右对齐贴框内侧，避免在小屏或靠右时被裁剪）
-    let dir_txt = if plan.is_long { "做多" } else { "做空" };
-    let quality_suffix = if plan.quality >= 3 { " [强]" } else { "" };
-    let tp_prefix = if plan.status == TradePlanStatus::TargetHit {
-        format!("已止盈 {:.1}R", plan.rr_ratio)
-    } else {
-        format!("TP {} {:.1}R", plan.target_reason, plan.rr_ratio)
-    };
-    let sl_prefix = if plan.status == TradePlanStatus::Stopped {
-        "已止损"
-    } else {
-        "SL"
-    };
-
-    let tag_x = x2 - 2.0;
-    let min_gap = 16.5_f32;
-    draw_plan_tag(
-        painter,
-        tag_x,
-        y_entry,
-        &format!(
-            "{dir_txt} {}{} · {}",
-            plan.label,
-            quality_suffix,
-            format_price(plan.entry)
-        ),
-        entry_col,
-        plot_rect,
-    );
-    if (y_target - y_entry).abs() >= min_gap {
-        draw_plan_tag(
-            painter,
-            tag_x,
-            y_target,
-            &format!("{tp_prefix} · {}", format_price(plan.target)),
-            tp_col,
-            plot_rect,
-        );
-    }
-    if (y_stop - y_entry).abs() >= min_gap {
-        draw_plan_tag(
-            painter,
-            tag_x,
-            y_stop,
-            &format!("{sl_prefix} · {}", format_price(plan.stop)),
-            sl_col,
-            plot_rect,
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_signal_pill(
+pub(crate) fn draw_signal_pill(
     painter: &egui::Painter,
     x: f32,
     anchor_y: f32,
@@ -1960,6 +1752,8 @@ pub fn draw_price_action(
     interval_ms: i64,
     config: &PriceActionConfig,
     cache: &mut PriceActionCache,
+    selected_plan: Option<SignalPlanKey>,
+    occupied: &mut HashMap<(i64, bool), usize>,
     palette: &ThemePalette,
 ) {
     if !config.enabled || candles.len() < 10 {
@@ -1984,12 +1778,14 @@ pub fn draw_price_action(
     // 0. 绘制最新主信号的参考入场 / 止损 / 目标区带（置于信号标签之下）
     if config.show_trade_plan {
         if let Some(plan) = &analysis.latest_plan {
-            draw_trade_plan_overlay(
+            let is_selected = selected_plan == Some(plan.key());
+            draw_signal_trade_plan(
                 painter,
                 plot_rect,
                 transform,
                 interval_ms,
                 plan,
+                is_selected,
                 is_dark,
                 palette,
             );
@@ -1999,8 +1795,7 @@ pub fn draw_price_action(
     let candle_px = (transform.time_to_x(interval_ms as f64) - transform.time_to_x(0.0)).abs();
     let hide_minor_labels = candle_px < 2.8;
 
-    // 同一根 K 线同侧（上方/下方）多信号自动垂直错位，避免重叠
-    let mut occupied: HashMap<(i64, bool), usize> = HashMap::new();
+    // 同一根 K 线同侧（上方/下方）多信号自动垂直错位，避免与同类及 ICT/SMC 信号重叠
     let mut next_slot = |ts: i64, below: bool| -> usize {
         let entry = occupied.entry((ts, below)).or_insert(0);
         let slot = *entry;
