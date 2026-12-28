@@ -56,3 +56,7 @@
 - **未覆盖项**：
   - 本机未安装 `aarch64-linux-android` target（仅 `x86_64-pc-windows-gnu`），未执行 Android 端本地交叉编译。
   - 排查时本地代理 `http://127.0.0.1:7897` 访问 Binance 超时，未能在线抓取 WS 帧间隔；建议代理连通后实测桌面端与移动端 K 线实时跳动频率，并在后续发版时作为重要修复写入 Release 说明。
+
+## 版本发布记录
+
+- **2026-12-28 11:12 (+08:00)**：将项目版本号统一升级至 `1.2.5`（`Cargo.toml`、`Cargo.lock`、`android/rust/Cargo.toml`、`android/app/build.gradle`、`installer/my-rust-tv.iss`、`scripts/install-desktop.sh`），推送并打标签 `v1.2.5` 触发 Release 发布。
