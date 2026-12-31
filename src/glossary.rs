@@ -1,5 +1,6 @@
 use crate::theme::{
-    draw_close_icon, draw_glossary_icon, top_icon_button, tv_pasteable_input_field, ThemePalette,
+    draw_close_icon, draw_glossary_icon, top_icon_button, tv_pasteable_input_field_with_response,
+    ThemePalette,
 };
 use egui::{Color32, Frame, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
 
@@ -1043,6 +1044,15 @@ impl GlossaryState {
     pub fn step_back(&mut self) {
         self.selected_id = self.history.pop();
     }
+
+    pub fn open_term(&mut self, term_id: &'static str) {
+        self.open = true;
+        self.focus_search = false;
+        self.category = GlossaryCategory::All;
+        if find_term(term_id).is_some() {
+            self.navigate_to(term_id);
+        }
+    }
 }
 
 fn detail_section_card(
@@ -1093,7 +1103,7 @@ fn render_glossary_body(
     state: &mut GlossaryState,
     palette: &ThemePalette,
     close: &mut bool,
-) {
+) -> Option<egui::Id> {
     // Header
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -1133,46 +1143,46 @@ fn render_glossary_body(
 
     ui.add_space(6.0);
 
-    // Search box (pasteable on Android)
+    // Search box (pasteable on Android; returns actual TextEdit Response for reliable focus)
     let mut query_changed = false;
+    let mut search_input_id = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let search_w =
-            (ui.available_width() - if state.query.is_empty() { 0.0 } else { 30.0 }).max(120.0);
-        let prev_snapshot = state.selected_id.is_some().then(|| state.query.clone());
-        ui.allocate_ui_with_layout(
-            Vec2::new(search_w, 28.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.set_width(search_w);
-                #[cfg(not(target_os = "android"))]
-                if state.focus_search {
-                    let input_id = ui.make_persistent_id("glossary_search_input");
-                    ui.ctx().memory_mut(|m| m.request_focus(input_id));
-                    state.focus_search = false;
-                }
-                #[cfg(target_os = "android")]
-                if state.focus_search {
-                    state.focus_search = false;
-                }
-                tv_pasteable_input_field(
-                    ui,
-                    "glossary_search_input",
-                    &mut state.query,
-                    "搜英文 / 中文 / 缩写 (如 MTR, H2, 80%)",
-                    false,
-                    false,
-                    palette,
-                );
-            },
-        );
-        if let Some(prev) = prev_snapshot {
-            query_changed = state.query != prev;
+            (ui.available_width() - if state.query.is_empty() { 0.0 } else { 32.0 }).max(120.0);
+        let (input_resp, pasted) = ui
+            .allocate_ui_with_layout(
+                Vec2::new(search_w, 28.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(search_w);
+                    tv_pasteable_input_field_with_response(
+                        ui,
+                        "glossary_search_input",
+                        &mut state.query,
+                        "搜英文 / 中文 / 缩写 (如 MTR, H2, 80%)",
+                        false,
+                        false,
+                        palette,
+                    )
+                },
+            )
+            .inner;
+        search_input_id = Some(input_resp.id);
+        if state.focus_search && !ui.is_sizing_pass() {
+            #[cfg(not(target_os = "android"))]
+            input_resp.request_focus();
+            state.focus_search = false;
+        }
+        if input_resp.changed() || pasted == Some(true) {
+            query_changed = true;
         }
         if !state.query.is_empty()
             && top_icon_button(ui, false, "清空搜索", palette, draw_close_icon).clicked()
         {
             state.query.clear();
+            #[cfg(not(target_os = "android"))]
+            input_resp.request_focus();
         }
     });
     if query_changed && state.selected_id.is_some() {
@@ -1384,7 +1394,7 @@ fn render_glossary_body(
                 }
                 ui.add_space(10.0);
             });
-        return;
+        return search_input_id;
     }
 
     // List view
@@ -1421,7 +1431,7 @@ fn render_glossary_body(
                 state.category = GlossaryCategory::All;
             }
         });
-        return;
+        return search_input_id;
     }
 
     let mut picked_id: Option<&'static str> = None;
@@ -1502,6 +1512,7 @@ fn render_glossary_body(
     if let Some(id) = picked_id {
         state.navigate_to(id);
     }
+    search_input_id
 }
 
 pub fn render_glossary_panel(
@@ -1575,7 +1586,15 @@ pub fn render_glossary_panel(
                     ],
                     Stroke::new(1.0_f32, palette.border),
                 );
-                render_glossary_body(ui, state, palette, &mut close);
+                let search_id = render_glossary_body(ui, state, palette, &mut close);
+                let search_was_focused =
+                    search_id.is_some_and(|id| ctx.memory(|m| m.had_focus_last_frame(id)));
+                if !search_was_focused
+                    && !ctx.wants_keyboard_input()
+                    && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                {
+                    close = true;
+                }
             });
     }
 
@@ -1653,5 +1672,149 @@ mod tests {
         assert!(multi.iter().any(|t| t.id == "h2_l2"));
 
         assert!(filter_terms("不存在的术语XYZ", GlossaryCategory::All).is_empty());
+    }
+
+    #[test]
+    fn test_glossary_search_input_focus_hitbox_modal_and_ime() {
+        let palette = ThemePalette::dark();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 860.0));
+        let base_raw = egui::RawInput {
+            screen_rect: Some(screen),
+            focused: true,
+            ..Default::default()
+        };
+
+        // 1. Desktop SidePanel: auto-focus, multi-step typing (empty -> non-empty), and IME commit
+        let ctx = egui::Context::default();
+        crate::theme::apply_egui_theme(&ctx, crate::theme::ThemeMode::Dark);
+        let mut state = GlossaryState {
+            open: true,
+            focus_search: true,
+            ..Default::default()
+        };
+        let _ = ctx.run(base_raw.clone(), |ctx| {
+            render_glossary_panel(ctx, &mut state, false, &palette);
+        });
+        assert!(
+            ctx.wants_keyboard_input(),
+            "SidePanel search should auto-focus"
+        );
+
+        let mut r_t1 = base_raw.clone();
+        r_t1.events = vec![egui::Event::Text("M".to_string())];
+        let _ = ctx.run(r_t1, |ctx| {
+            render_glossary_panel(ctx, &mut state, false, &palette);
+        });
+        let mut r_t2 = base_raw.clone();
+        r_t2.events = vec![egui::Event::Text("TR".to_string())];
+        let _ = ctx.run(r_t2, |ctx| {
+            render_glossary_panel(ctx, &mut state, false, &palette);
+        });
+        assert_eq!(state.query, "MTR");
+
+        // 2. Clicking near the left/top padding of the visual input frame must still focus TextEdit
+        let ctx2 = egui::Context::default();
+        crate::theme::apply_egui_theme(&ctx2, crate::theme::ThemeMode::Dark);
+        let mut state2 = GlossaryState {
+            open: true,
+            focus_search: false,
+            ..Default::default()
+        };
+        let _ = ctx2.run(base_raw.clone(), |ctx| {
+            egui::TopBottomPanel::top("top_bar")
+                .exact_height(42.0)
+                .show(ctx, |_ui| {});
+            render_glossary_panel(ctx, &mut state2, false, &palette);
+        });
+        let edge_pos = Pos2::new(1096.0, 91.0);
+        let mut rd = base_raw.clone();
+        rd.events = vec![
+            egui::Event::PointerMoved(edge_pos),
+            egui::Event::PointerButton {
+                pos: edge_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let _ = ctx2.run(rd, |ctx| {
+            egui::TopBottomPanel::top("top_bar")
+                .exact_height(42.0)
+                .show(ctx, |_ui| {});
+            render_glossary_panel(ctx, &mut state2, false, &palette);
+        });
+        let mut ru = base_raw.clone();
+        ru.events = vec![
+            egui::Event::PointerMoved(edge_pos),
+            egui::Event::PointerButton {
+                pos: edge_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let _ = ctx2.run(ru, |ctx| {
+            egui::TopBottomPanel::top("top_bar")
+                .exact_height(42.0)
+                .show(ctx, |_ui| {});
+            render_glossary_panel(ctx, &mut state2, false, &palette);
+        });
+        assert!(
+            ctx2.wants_keyboard_input(),
+            "clicking edge padding inside input frame should focus TextEdit"
+        );
+        let mut r_ime1 = base_raw.clone();
+        r_ime1.events = vec![
+            egui::Event::Ime(egui::ImeEvent::Enabled),
+            egui::Event::Ime(egui::ImeEvent::Preedit("xie".to_string())),
+        ];
+        let _ = ctx2.run(r_ime1, |ctx| {
+            egui::TopBottomPanel::top("top_bar")
+                .exact_height(42.0)
+                .show(ctx, |_ui| {});
+            render_glossary_panel(ctx, &mut state2, false, &palette);
+        });
+        let mut r_ime2 = base_raw.clone();
+        r_ime2.events = vec![
+            egui::Event::Ime(egui::ImeEvent::Commit("楔形".to_string())),
+            egui::Event::Ime(egui::ImeEvent::Disabled),
+        ];
+        let _ = ctx2.run(r_ime2, |ctx| {
+            egui::TopBottomPanel::top("top_bar")
+                .exact_height(42.0)
+                .show(ctx, |_ui| {});
+            render_glossary_panel(ctx, &mut state2, false, &palette);
+        });
+        assert_eq!(state2.query, "楔形");
+
+        // 3. Modal mode (portrait / narrow window): focus must survive Frame-1 sizing pass!
+        let ctx_m = egui::Context::default();
+        crate::theme::apply_egui_theme(&ctx_m, crate::theme::ThemeMode::Dark);
+        let mut st_m = GlossaryState {
+            open: true,
+            focus_search: true,
+            ..Default::default()
+        };
+        let raw_m = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 800.0))),
+            focused: true,
+            ..Default::default()
+        };
+        let _ = ctx_m.run(raw_m.clone(), |ctx| {
+            render_glossary_panel(ctx, &mut st_m, true, &palette);
+        });
+        let _ = ctx_m.run(raw_m.clone(), |ctx| {
+            render_glossary_panel(ctx, &mut st_m, true, &palette);
+        });
+        assert!(
+            ctx_m.wants_keyboard_input(),
+            "Modal search should focus after Window sizing pass"
+        );
+        let mut raw_mt = raw_m;
+        raw_mt.events = vec![egui::Event::Text("20GB".to_string())];
+        let _ = ctx_m.run(raw_mt, |ctx| {
+            render_glossary_panel(ctx, &mut st_m, true, &palette);
+        });
+        assert_eq!(st_m.query, "20GB");
     }
 }

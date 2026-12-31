@@ -289,6 +289,66 @@ pub fn draw_candles_and_volume(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn draw_hline_hover_preview(
+    plot_painter: &egui::Painter,
+    painter: &egui::Painter,
+    plot_rect: Rect,
+    price_axis_rect: Rect,
+    price: f64,
+    transform: &ChartTransform,
+    color: Color32,
+) {
+    let y = transform.price_to_y(price);
+    if y < plot_rect.top() || y > plot_rect.bottom() {
+        return;
+    }
+    let col = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 150);
+    draw_dashed_segment(
+        plot_painter,
+        Pos2::new(plot_rect.left(), y),
+        Pos2::new(plot_rect.right(), y),
+        Stroke::new(1.2_f32, col),
+        5.0,
+        4.0,
+    );
+    draw_price_badge(
+        painter,
+        price_axis_rect,
+        y,
+        &format_price(price),
+        col,
+        contrast_fg(color),
+        18.0,
+    );
+}
+
+fn draw_live_metric_pill(
+    painter: &egui::Painter,
+    plot_rect: Rect,
+    anchor_pos: Pos2,
+    text: String,
+    palette: &ThemePalette,
+) {
+    let galley = painter.layout_no_wrap(text, FontId::monospace(11.0), palette.position_label_fg);
+    let sz = galley.size() + Vec2::new(10.0, 5.0);
+    let x = (anchor_pos.x + 10.0).clamp(
+        plot_rect.left() + 6.0,
+        (plot_rect.right() - sz.x - 6.0).max(plot_rect.left() + 6.0),
+    );
+    let y = (anchor_pos.y - sz.y - 8.0).clamp(
+        plot_rect.top() + 6.0,
+        (plot_rect.bottom() - sz.y - 6.0).max(plot_rect.top() + 6.0),
+    );
+    let rect = Rect::from_min_size(Pos2::new(x, y), sz);
+    painter.rect_filled(rect, Rounding::same(5.0), palette.position_label_bg);
+    painter.galley(
+        rect.min + Vec2::new(5.0, 2.5),
+        galley,
+        palette.position_label_fg,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn draw_single_drawing(
     plot_painter: &egui::Painter,
     painter: &egui::Painter,
@@ -296,13 +356,29 @@ pub fn draw_single_drawing(
     price_axis_rect: Rect,
     d: &Drawing,
     transform: &ChartTransform,
+    interval_ms: i64,
     selected: bool,
+    hovered: bool,
+    hovered_handle: Option<usize>,
+    show_live_metrics: bool,
+    touch_ui: bool,
     palette: &ThemePalette,
 ) {
     let color = d.style.color32();
     let stroke = Stroke::new(
-        d.style.stroke_width + if selected { 0.7 } else { 0.0 },
+        d.style.stroke_width
+            + if selected {
+                0.7
+            } else if hovered {
+                0.4
+            } else {
+                0.0
+            },
         color,
+    );
+    let hover_glow = Stroke::new(
+        d.style.stroke_width + 3.4,
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 52),
     );
 
     match &d.kind {
@@ -311,13 +387,12 @@ pub fn draw_single_drawing(
             let x0 = start_ts_ms
                 .map(|ts| transform.time_to_x(ts as f64).max(plot_rect.left()))
                 .unwrap_or(plot_rect.left());
-            draw_styled_line(
-                plot_painter,
-                Pos2::new(x0, y),
-                Pos2::new(plot_rect.right(), y),
-                stroke,
-                d.style.dashed,
-            );
+            let a = Pos2::new(x0, y);
+            let b = Pos2::new(plot_rect.right(), y);
+            if hovered && !selected {
+                draw_styled_line(plot_painter, a, b, hover_glow, false);
+            }
+            draw_styled_line(plot_painter, a, b, stroke, d.style.dashed);
             if !d.note.is_empty() {
                 plot_painter.text(
                     Pos2::new(x0 + 8.0, y - 4.0),
@@ -360,6 +435,9 @@ pub fn draw_single_drawing(
                     }
                 }
             }
+            if hovered && !selected {
+                draw_styled_line(plot_painter, draw_a, draw_b, hover_glow, false);
+            }
             draw_styled_line(plot_painter, draw_a, draw_b, stroke, d.style.dashed);
             if !d.note.is_empty() {
                 plot_painter.text(
@@ -368,6 +446,19 @@ pub fn draw_single_drawing(
                     &d.note,
                     FontId::proportional(12.0),
                     color,
+                );
+            }
+            if show_live_metrics {
+                let dp = end.price - start.price;
+                let pct = (dp / start.price.abs().max(1e-9)) * 100.0;
+                let bars = ((end.ts_ms - start.ts_ms).abs() / interval_ms.max(1)).max(0);
+                let sign = if dp >= 0.0 { "+" } else { "-" };
+                draw_live_metric_pill(
+                    plot_painter,
+                    plot_rect,
+                    b,
+                    format!("{sign}{} ({:+.2}%) · {bars}根", format_price(dp.abs()), pct),
+                    palette,
                 );
             }
         }
@@ -386,6 +477,25 @@ pub fn draw_single_drawing(
             }
             let rect = raw_rect.intersect(visible_bounds);
             plot_painter.rect_filled(rect, 0.0, d.style.fill32());
+            if selected {
+                plot_painter.rect_stroke(
+                    rect,
+                    0.0,
+                    Stroke::new(
+                        (d.style.stroke_width * 0.75).clamp(1.1, 2.0),
+                        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 210),
+                    ),
+                );
+            } else if hovered {
+                plot_painter.rect_stroke(
+                    rect,
+                    0.0,
+                    Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 125),
+                    ),
+                );
+            }
             if *show_midline {
                 let mid_y = raw_rect.center().y;
                 if mid_y >= plot_rect.top() && mid_y <= plot_rect.bottom() {
@@ -406,6 +516,19 @@ pub fn draw_single_drawing(
                     &d.note,
                     FontId::proportional(12.0),
                     color,
+                );
+            }
+            if show_live_metrics {
+                let hi = start.price.max(end.price);
+                let lo = start.price.min(end.price);
+                let pct = ((hi - lo) / lo.abs().max(1e-9)) * 100.0;
+                let bars = ((end.ts_ms - start.ts_ms).abs() / interval_ms.max(1)).max(0);
+                draw_live_metric_pill(
+                    plot_painter,
+                    plot_rect,
+                    Pos2::new(raw_rect.right(), raw_rect.top()),
+                    format!("幅度 {pct:.2}% · {bars}根"),
+                    palette,
                 );
             }
         }
@@ -442,9 +565,27 @@ pub fn draw_single_drawing(
                     plot_painter.rect_filled(
                         rect,
                         0.0,
-                        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 44),
+                        Color32::from_rgba_unmultiplied(
+                            col.r(),
+                            col.g(),
+                            col.b(),
+                            if selected { 52 } else { 44 },
+                        ),
                     );
                 }
+            }
+            if selected {
+                plot_painter.rect_stroke(
+                    total_box.intersect(visible_bounds),
+                    0.0,
+                    Stroke::new(1.1_f32, palette.border_strong),
+                );
+            } else if hovered {
+                plot_painter.rect_stroke(
+                    total_box.intersect(visible_bounds),
+                    0.0,
+                    Stroke::new(1.0_f32, palette.border),
+                );
             }
             if let Some((ea, eb)) = clip_segment_to_rect(
                 Pos2::new(x0, y_entry),
@@ -456,6 +597,23 @@ pub fn draw_single_drawing(
             }
 
             if selected {
+                for (y_lvl, price_val, bg) in [
+                    (y_tp, *target_price, palette.bull),
+                    (y_sl, *stop_price, palette.bear),
+                    (y_entry, entry.price, palette.position_entry_line),
+                ] {
+                    if y_lvl >= plot_rect.top() && y_lvl <= plot_rect.bottom() {
+                        draw_price_badge(
+                            painter,
+                            price_axis_rect,
+                            y_lvl,
+                            &format_price(price_val),
+                            bg,
+                            contrast_fg(bg),
+                            17.0,
+                        );
+                    }
+                }
                 let m = calc_position_metrics(
                     *is_long,
                     entry.price,
@@ -486,18 +644,27 @@ pub fn draw_single_drawing(
     }
 
     if selected {
-        let handle_r = if cfg!(target_os = "android") {
-            7.0
-        } else {
-            4.5
-        };
-        let handle_stroke = Stroke::new(1.5_f32, palette.handle_stroke);
-        for &h in d.handles(transform).as_slice() {
-            if cfg!(target_os = "android") {
+        let handle_r = if touch_ui { 7.5 } else { 5.0 };
+        let handle_stroke = Stroke::new(
+            1.6_f32,
+            if d.locked {
+                palette.text_muted
+            } else {
+                palette.handle_stroke
+            },
+        );
+        for (idx, &h) in d.handles(transform).as_slice().iter().enumerate() {
+            if touch_ui {
                 plot_painter.circle_stroke(
                     h,
-                    12.0,
+                    handle_r + 5.0,
                     Stroke::new(1.0_f32, palette.accent.linear_multiply(0.45)),
+                );
+            } else if hovered_handle == Some(idx) {
+                plot_painter.circle_stroke(
+                    h,
+                    handle_r + 3.5,
+                    Stroke::new(1.5_f32, palette.accent.linear_multiply(0.65)),
                 );
             }
             plot_painter.circle_filled(h, handle_r, palette.handle_fill);

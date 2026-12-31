@@ -441,6 +441,7 @@ mod tests {
         assert!(!cfg.pa.enabled);
         assert!(cfg.pa.ema_filter);
         assert!(cfg.pa.show_gap_bar);
+        assert!(cfg.pa.show_reversals);
         assert!(!cfg.smc.enabled);
         assert!(cfg.smc.show_ict_2022);
         assert!(cfg.smc.show_ifvg_reversal);

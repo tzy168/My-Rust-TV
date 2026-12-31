@@ -1,4 +1,4 @@
-use crate::model::{find_nearest_candle, load_json, save_json, Candle, Timeframe};
+use crate::model::{load_json, save_json, Candle, Timeframe};
 use crate::transform::ChartTransform;
 use egui::{Color32, Pos2};
 use serde::{Deserialize, Serialize};
@@ -170,11 +170,17 @@ impl Drawing {
                 pts[0] = Pos2::new(x, y);
                 1
             }
-            DrawingKind::TrendLine { start, end, .. }
-            | DrawingKind::Rectangle { start, end, .. } => {
+            DrawingKind::TrendLine { start, end, .. } => {
                 pts[0] = transform.data_to_screen(start.ts_ms, start.price);
                 pts[1] = transform.data_to_screen(end.ts_ms, end.price);
                 2
+            }
+            DrawingKind::Rectangle { start, end, .. } => {
+                pts[0] = transform.data_to_screen(start.ts_ms, start.price);
+                pts[1] = transform.data_to_screen(end.ts_ms, start.price);
+                pts[2] = transform.data_to_screen(end.ts_ms, end.price);
+                pts[3] = transform.data_to_screen(start.ts_ms, end.price);
+                4
             }
             DrawingKind::PositionBox {
                 entry,
@@ -284,6 +290,39 @@ impl Drawing {
         None
     }
 
+    /// 命中优先级：控制点(4) > 直线/水平线(3) > 矩形边框/仓位盒入场线(2) > 区域内部(1)
+    /// 确保画在矩形/仓位盒内部的趋势线或水平线始终优先被点选与拖拽
+    pub fn hit_priority(&self, part: HitPart, pos: Pos2, transform: &ChartTransform) -> u8 {
+        if matches!(part, HitPart::Handle(_)) {
+            return 4;
+        }
+        match &self.kind {
+            DrawingKind::HorizontalLine { .. } | DrawingKind::TrendLine { .. } => 3,
+            DrawingKind::Rectangle { start, end, .. } => {
+                let a = transform.data_to_screen(start.ts_ms, start.price);
+                let b = transform.data_to_screen(end.ts_ms, end.price);
+                let rect = egui::Rect::from_two_pos(a, b);
+                let near_edge = (pos.x - rect.left()).abs() <= 7.0
+                    || (pos.x - rect.right()).abs() <= 7.0
+                    || (pos.y - rect.top()).abs() <= 7.0
+                    || (pos.y - rect.bottom()).abs() <= 7.0;
+                if near_edge {
+                    2
+                } else {
+                    1
+                }
+            }
+            DrawingKind::PositionBox { entry, .. } => {
+                let y_en = transform.price_to_y(entry.price);
+                if (pos.y - y_en).abs() <= 7.0 {
+                    2
+                } else {
+                    1
+                }
+            }
+        }
+    }
+
     pub fn move_handle(
         &mut self,
         handle_idx: usize,
@@ -314,7 +353,15 @@ impl Drawing {
             },
             DrawingKind::Rectangle { start, end, .. } => match handle_idx {
                 0 => *start = anchor,
-                _ => *end = anchor,
+                1 => {
+                    end.ts_ms = anchor.ts_ms;
+                    start.price = anchor.price;
+                }
+                2 => *end = anchor,
+                _ => {
+                    start.ts_ms = anchor.ts_ms;
+                    end.price = anchor.price;
+                }
             },
             DrawingKind::PositionBox {
                 is_long,
@@ -357,7 +404,7 @@ impl Drawing {
                         anchor.price.max(entry.price + eps)
                     };
                 }
-                _ => *end_ts_ms = anchor.ts_ms,
+                _ => *end_ts_ms = anchor.ts_ms.max(entry.ts_ms.saturating_add(1)),
             },
         }
     }
@@ -439,29 +486,38 @@ pub fn snap_to_ohlc(
     interval_ms: i64,
     max_px_dist: f32,
 ) -> Option<(Anchor, Pos2)> {
-    let ts = transform.x_to_time(cursor.x) as i64;
-    let c = find_nearest_candle(candles, ts)?;
-    if (c.open_time - ts).abs() > interval_ms * 2 {
+    if candles.is_empty() {
         return None;
     }
-    let x = transform.time_to_x(c.open_time as f64);
-    let mut best: Option<(f64, Pos2, f32)> = None;
-    for p in [c.open, c.high, c.low, c.close] {
-        let pos = Pos2::new(x, transform.price_to_y(p));
-        let dist = cursor.distance(pos);
-        if dist <= max_px_dist && best.is_none_or(|b| dist < b.2) {
-            best = Some((p, pos, dist));
+    let ts = transform.x_to_time(cursor.x) as i64;
+    let center_idx = candles
+        .partition_point(|c| c.open_time < ts)
+        .min(candles.len() - 1);
+    let t_left = transform.x_to_time(cursor.x - max_px_dist).floor() as i64 - interval_ms;
+    let t_right = transform.x_to_time(cursor.x + max_px_dist).ceil() as i64 + interval_ms;
+    let start_idx = candles
+        .partition_point(|c| c.open_time < t_left)
+        .max(center_idx.saturating_sub(12));
+    let end_idx = (center_idx + 12).min(candles.len() - 1);
+
+    let mut best: Option<(i64, f64, Pos2, f32)> = None;
+    for c in &candles[start_idx..=end_idx] {
+        if c.open_time > t_right {
+            break;
+        }
+        let x = transform.time_to_x(c.open_time as f64);
+        if (x - cursor.x).abs() > max_px_dist {
+            continue;
+        }
+        for p in [c.high, c.low, c.open, c.close] {
+            let pos = Pos2::new(x, transform.price_to_y(p));
+            let dist = cursor.distance(pos);
+            if dist <= max_px_dist && best.is_none_or(|b| dist < b.3) {
+                best = Some((c.open_time, p, pos, dist));
+            }
         }
     }
-    best.map(|(price, pos, _)| {
-        (
-            Anchor {
-                ts_ms: c.open_time,
-                price,
-            },
-            pos,
-        )
-    })
+    best.map(|(ts_ms, price, pos, _)| (Anchor { ts_ms, price }, pos))
 }
 
 #[derive(Debug, Default)]
@@ -572,6 +628,36 @@ impl DrawingStore {
             return self.items.len() != before;
         }
         false
+    }
+
+    pub fn duplicate(&mut self, id: u64, offset_ts_ms: i64, offset_price: f64) -> Option<u64> {
+        let mut cloned = self.get(id)?.clone();
+        self.push_undo_snapshot();
+        let new_id = self.next_id;
+        self.next_id += 1;
+        cloned.id = new_id;
+        cloned.locked = false;
+        match &mut cloned.kind {
+            DrawingKind::HorizontalLine { price, start_ts_ms } => {
+                *price = (*price + offset_price).max(1e-9);
+                if let Some(ts) = start_ts_ms {
+                    *ts += offset_ts_ms;
+                }
+            }
+            DrawingKind::TrendLine { start, end, .. }
+            | DrawingKind::Rectangle { start, end, .. } => {
+                start.ts_ms += offset_ts_ms;
+                end.ts_ms += offset_ts_ms;
+            }
+            DrawingKind::PositionBox {
+                entry, end_ts_ms, ..
+            } => {
+                entry.ts_ms += offset_ts_ms;
+                *end_ts_ms += offset_ts_ms;
+            }
+        }
+        self.items.push(cloned);
+        Some(new_id)
     }
 
     pub fn get(&self, id: u64) -> Option<&Drawing> {
@@ -762,5 +848,168 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(loaded.items.len(), 1);
         assert_eq!(loaded.items[0].symbol, "BTCUSDT");
+    }
+
+    #[test]
+    fn test_rectangle_four_corner_handles_and_position_width_clamp() {
+        let tf = test_transform();
+        let mut rect = Drawing {
+            id: 1,
+            symbol: "BTCUSDT".into(),
+            kind: DrawingKind::Rectangle {
+                start: Anchor {
+                    ts_ms: 1_200_000,
+                    price: 160.0,
+                },
+                end: Anchor {
+                    ts_ms: 1_600_000,
+                    price: 130.0,
+                },
+                show_midline: true,
+            },
+            style: DrawingStyle::default(),
+            visible_tfs: u16::MAX,
+            locked: false,
+            note: String::new(),
+        };
+        assert_eq!(rect.handles(&tf).as_slice().len(), 4);
+        // 拖拽右上角(1)应仅修改 end.ts_ms 和 start.price
+        rect.move_handle(
+            1,
+            Anchor {
+                ts_ms: 1_700_000,
+                price: 175.0,
+            },
+            false,
+            false,
+        );
+        // 拖拽左下角(3)应仅修改 start.ts_ms 和 end.price
+        rect.move_handle(
+            3,
+            Anchor {
+                ts_ms: 1_150_000,
+                price: 120.0,
+            },
+            false,
+            false,
+        );
+        if let DrawingKind::Rectangle { start, end, .. } = rect.kind {
+            assert_eq!(start.ts_ms, 1_150_000);
+            assert!((start.price - 175.0).abs() < 1e-9);
+            assert_eq!(end.ts_ms, 1_700_000);
+            assert!((end.price - 120.0).abs() < 1e-9);
+        }
+
+        // 仓位盒右侧宽度手柄拖到入场时间左侧时应钳制不反转
+        let mut pos = Drawing {
+            id: 2,
+            symbol: "BTCUSDT".into(),
+            kind: DrawingKind::PositionBox {
+                is_long: true,
+                entry: Anchor {
+                    ts_ms: 1_500_000,
+                    price: 150.0,
+                },
+                stop_price: 145.0,
+                target_price: 160.0,
+                end_ts_ms: 1_600_000,
+                risk_usdt: 100.0,
+            },
+            style: DrawingStyle::default(),
+            visible_tfs: u16::MAX,
+            locked: false,
+            note: String::new(),
+        };
+        pos.move_handle(
+            3,
+            Anchor {
+                ts_ms: 1_300_000,
+                price: 150.0,
+            },
+            false,
+            false,
+        );
+        if let DrawingKind::PositionBox {
+            entry, end_ts_ms, ..
+        } = pos.kind
+        {
+            assert!(end_ts_ms > entry.ts_ms);
+        }
+    }
+
+    #[test]
+    fn test_hit_priority_multi_candle_magnet_and_duplicate() {
+        let tf = test_transform();
+        let rect = Drawing {
+            id: 1,
+            symbol: "BTCUSDT".into(),
+            kind: DrawingKind::Rectangle {
+                start: Anchor {
+                    ts_ms: 1_200_000,
+                    price: 180.0,
+                },
+                end: Anchor {
+                    ts_ms: 1_800_000,
+                    price: 120.0,
+                },
+                show_midline: false,
+            },
+            style: DrawingStyle::default(),
+            visible_tfs: u16::MAX,
+            locked: false,
+            note: String::new(),
+        };
+        let line = Drawing {
+            id: 2,
+            symbol: "BTCUSDT".into(),
+            kind: DrawingKind::HorizontalLine {
+                price: 150.0,
+                start_ts_ms: None,
+            },
+            style: DrawingStyle::default(),
+            visible_tfs: u16::MAX,
+            locked: false,
+            note: String::new(),
+        };
+        let center_pos = tf.data_to_screen(1_500_000, 150.0);
+        assert!(
+            line.hit_priority(HitPart::Body, center_pos, &tf)
+                > rect.hit_priority(HitPart::Body, center_pos, &tf)
+        );
+
+        // 相邻 K 线高点磁吸：光标 x 更靠近 c0，但 y 紧贴相邻 c1 的高点
+        let candles = vec![
+            Candle {
+                open_time: 1_500_000,
+                open: 120.0,
+                high: 125.0,
+                low: 115.0,
+                close: 122.0,
+                volume: 10.0,
+                close_time: 1_509_999,
+            },
+            Candle {
+                open_time: 1_510_000,
+                open: 122.0,
+                high: 165.0,
+                low: 120.0,
+                close: 160.0,
+                volume: 10.0,
+                close_time: 1_519_999,
+            },
+        ];
+        let cursor = Pos2::new(tf.time_to_x(1_502_000.0), tf.price_to_y(165.0) + 1.0);
+        let snapped =
+            snap_to_ohlc(cursor, &candles, &tf, 10_000, 24.0).expect("should snap neighbor");
+        assert_eq!(snapped.0.ts_ms, 1_510_000);
+        assert!((snapped.0.price - 165.0).abs() < 1e-9);
+
+        let mut store = DrawingStore::default();
+        let orig = store.add("BTCUSDT", line.kind, DrawingStyle::default());
+        let dup = store.duplicate(orig, 60_000, 2.0).expect("duplicate id");
+        assert_eq!(store.items.len(), 2);
+        assert_ne!(orig, dup);
+        assert!(store.undo());
+        assert_eq!(store.items.len(), 1);
     }
 }

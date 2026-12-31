@@ -483,7 +483,7 @@ pub fn tv_input_field(
             if focused { p.accent } else { p.border },
         ))
         .rounding(Rounding::same(7.0))
-        .inner_margin(egui::Margin::symmetric(10.0, 6.0));
+        .inner_margin(egui::Margin::ZERO);
     frame
         .show(ui, |ui| {
             let font = if monospace {
@@ -491,18 +491,70 @@ pub fn tv_input_field(
             } else {
                 FontId::proportional(12.5)
             };
+            let margin = egui::Margin::symmetric(10.0, 6.0);
+            let inner_w = (ui.available_width() - margin.sum().x).max(24.0);
             ui.add(
                 egui::TextEdit::singleline(text)
                     .id(id)
                     .frame(false)
+                    .margin(margin)
                     .password(password)
-                    .desired_width(ui.available_width())
+                    .desired_width(inner_w)
+                    .min_size(Vec2::new(0.0, 28.0))
                     .font(font)
                     .text_color(p.text_primary)
                     .hint_text(hint),
             )
         })
         .inner
+}
+
+pub fn tv_pasteable_input_field_with_response(
+    ui: &mut Ui,
+    id_salt: &str,
+    text: &mut String,
+    hint: &str,
+    password: bool,
+    monospace: bool,
+    p: &ThemePalette,
+) -> (Response, Option<bool>) {
+    #[cfg(target_os = "android")]
+    {
+        let mut pasted = None;
+        let btn_w = 54.0;
+        let input_w = (ui.available_width() - btn_w - 6.0).max(80.0);
+        let input_resp = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let resp = ui
+                    .allocate_ui_with_layout(
+                        Vec2::new(input_w, 28.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(input_w);
+                            tv_input_field(ui, id_salt, text, hint, password, monospace, p)
+                        },
+                    )
+                    .inner;
+                if ghost_button(ui, "粘贴", btn_w, 28.0, p).clicked() {
+                    match crate::clipboard::read_text() {
+                        Some(clip) if !clip.trim().is_empty() => {
+                            *text = clip.trim().to_string();
+                            pasted = Some(true);
+                        }
+                        _ => pasted = Some(false),
+                    }
+                }
+                resp
+            })
+            .inner;
+        (input_resp, pasted)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let resp = tv_input_field(ui, id_salt, text, hint, password, monospace, p);
+        (resp, None)
+    }
 }
 
 pub fn tv_pasteable_input_field(
@@ -514,38 +566,7 @@ pub fn tv_pasteable_input_field(
     monospace: bool,
     p: &ThemePalette,
 ) -> Option<bool> {
-    #[cfg(target_os = "android")]
-    {
-        let mut pasted = None;
-        let btn_w = 54.0;
-        let input_w = (ui.available_width() - btn_w - 6.0).max(80.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.allocate_ui_with_layout(
-                Vec2::new(input_w, 28.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.set_width(input_w);
-                    tv_input_field(ui, id_salt, text, hint, password, monospace, p);
-                },
-            );
-            if ghost_button(ui, "粘贴", btn_w, 28.0, p).clicked() {
-                match crate::clipboard::read_text() {
-                    Some(clip) if !clip.trim().is_empty() => {
-                        *text = clip.trim().to_string();
-                        pasted = Some(true);
-                    }
-                    _ => pasted = Some(false),
-                }
-            }
-        });
-        pasted
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        tv_input_field(ui, id_salt, text, hint, password, monospace, p);
-        None
-    }
+    tv_pasteable_input_field_with_response(ui, id_salt, text, hint, password, monospace, p).1
 }
 
 pub fn tv_inline_number_field(
@@ -1154,4 +1175,48 @@ pub fn draw_shuffle_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
     painter.line_segment([Pos2::new(ri, top), Pos2::new(ri - 2.3, top + 1.8)], s);
     painter.line_segment([Pos2::new(ri, bot), Pos2::new(ri - 2.3, bot - 1.8)], s);
     painter.line_segment([Pos2::new(ri, bot), Pos2::new(ri - 2.3, bot + 1.8)], s);
+}
+
+/// 保持绘图模式（连续画线）图标：铅笔 + 锁点/循环提示
+pub fn draw_stay_drawing_icon(painter: &egui::Painter, r: Rect, fg: Color32) {
+    let s = Stroke::new(1.35_f32, fg);
+    // Diagonal pencil stroke
+    let tip = Pos2::new(r.left() + 2.2, r.bottom() - 2.2);
+    let end = Pos2::new(r.right() - 4.2, r.top() + 2.2);
+    painter.line_segment([tip, end], s);
+    painter.line_segment(
+        [tip, Pos2::new(tip.x + 3.2, tip.y - 0.6)],
+        Stroke::new(1.2_f32, fg),
+    );
+    painter.line_segment(
+        [tip, Pos2::new(tip.x + 0.6, tip.y - 3.2)],
+        Stroke::new(1.2_f32, fg),
+    );
+    // Small lock badge at bottom-right
+    let lock = Rect::from_min_max(
+        Pos2::new(r.right() - 6.2, r.bottom() - 5.6),
+        Pos2::new(r.right() - 1.2, r.bottom() - 1.4),
+    );
+    painter.rect_stroke(lock, Rounding::same(1.0), Stroke::new(1.1_f32, fg));
+    painter.line_segment(
+        [
+            Pos2::new(lock.left() + 1.2, lock.top()),
+            Pos2::new(lock.left() + 1.2, lock.top() - 2.0),
+        ],
+        Stroke::new(1.1_f32, fg),
+    );
+    painter.line_segment(
+        [
+            Pos2::new(lock.right() - 1.2, lock.top()),
+            Pos2::new(lock.right() - 1.2, lock.top() - 2.0),
+        ],
+        Stroke::new(1.1_f32, fg),
+    );
+    painter.line_segment(
+        [
+            Pos2::new(lock.left() + 1.2, lock.top() - 2.0),
+            Pos2::new(lock.right() - 1.2, lock.top() - 2.0),
+        ],
+        Stroke::new(1.1_f32, fg),
+    );
 }

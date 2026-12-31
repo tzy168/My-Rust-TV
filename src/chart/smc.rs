@@ -1,17 +1,19 @@
 use crate::chart::fvg::{
     scan_fvgs_all, FvgConfig, FvgMitigationMode, FvgThresholdMode, FvgZone, FvgZoneKind,
 };
-use crate::chart::price_action::draw_signal_pill;
+use crate::chart::price_action::{draw_signal_pill, ChartSignalHit};
 use crate::chart::render::draw_dashed_segment;
 use crate::chart::trade_plan::{
-    draw_signal_trade_plan, SignalPlanKey, SignalPlanSource, SignalTradePlan, TradePlanStatus,
+    draw_signal_trade_plan, SignalPlanKey, SignalPlanSource, SignalReason, SignalTradePlan,
+    TradePlanStatus,
 };
-use crate::model::Candle;
+use crate::model::{format_price, Candle};
 use crate::theme::ThemePalette;
 use crate::transform::ChartTransform;
 use egui::{Color32, FontId, Pos2, Rect, Stroke};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 const ATR_PERIOD: usize = 14;
 const SWING_LEFT: usize = 4;
@@ -206,12 +208,13 @@ impl SmcSignalKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SmcSignal {
     pub kind: SmcSignalKind,
     pub is_long: bool,
     pub open_time: i64,
     pub anchor_price: f64,
+    pub reason: Arc<SignalReason>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -325,7 +328,7 @@ struct PendingIfvg {
     expire_idx: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct SmcPlanCandidate {
     idx: usize,
     kind: SmcSignalKind,
@@ -338,6 +341,7 @@ struct SmcPlanCandidate {
     dol_swings_len: usize,
     dol_fvgs: [f64; 4],
     dol_fvgs_len: usize,
+    reason: Arc<SignalReason>,
 }
 
 /// 判断毫秒 UTC 时间戳是否落在 ICT Killzone（伦敦盘 / 纽约上午 / 纽约下午含 Silver Bullet 窗口）
@@ -497,6 +501,117 @@ fn compute_dol_target(cand: &SmcPlanCandidate) -> Option<(f64, f64, &'static str
     }
 }
 
+fn describe_smc_confirm_bar(c: Candle, is_long: bool, atr: f64) -> String {
+    let range = (c.high - c.low).max(1e-12);
+    let body_pct = (((c.close - c.open).abs() / range) * 100.0).round() as u32;
+    let close_pos = if is_long {
+        ((c.close - c.low) / range * 100.0).round() as u32
+    } else {
+        ((c.high - c.close) / range * 100.0).round() as u32
+    };
+    let dir_txt = if is_long { "看涨" } else { "看跌" };
+    format!(
+        "{dir_txt}确认 K 线（实体占比 {body_pct}%，收盘位于优势侧 {close_pos}% 处，振幅 {:.1}×ATR）。",
+        range / atr.max(1e-9)
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_smc_reason(
+    kind: SmcSignalKind,
+    is_long: bool,
+    c: Candle,
+    atr: f64,
+    sweep_extreme: f64,
+    zone_low: f64,
+    zone_high: f64,
+    stop: f64,
+    pd_ok_label: &'static str,
+    in_kz: bool,
+) -> Arc<SignalReason> {
+    let dir_txt = if is_long { "做多" } else { "做空" };
+    let sweep_txt = if is_long {
+        "卖方流动性 SSL"
+    } else {
+        "买方流动性 BSL"
+    };
+    let kz_txt = if in_kz {
+        "处于 ICT Killzone 活跃时段"
+    } else {
+        "常规交易时段"
+    };
+    let (title, setup, management) = match kind {
+        SmcSignalKind::Ict2022 => (
+            format!("ICT · 2022 模型{dir_txt}"),
+            format!(
+                "先扫荡{sweep_txt}（极值 {}），随后强势位移触发 MSS 并留下 FVG [{} - {}]，回踩 FVG 后收出确认 K 线。",
+                format_price(sweep_extreme),
+                format_price(zone_low),
+                format_price(zone_high)
+            ),
+            format!(
+                "结构止损设于回踩/FVG 边界 {}，目标优先锁定对侧未扫荡流动性（DOL）。",
+                format_price(stop)
+            ),
+        ),
+        SmcSignalKind::IfvgReversal | SmcSignalKind::Confluence => (
+            format!("ICT · IFVG 反转{dir_txt}"),
+            format!(
+                "扫荡{sweep_txt}（极值 {}）后反向位移穿透原 FVG [{} - {}] 完成极性翻转（IFVG），多空主导权切换。",
+                format_price(sweep_extreme),
+                format_price(zone_low),
+                format_price(zone_high)
+            ),
+            format!(
+                "结构止损锚定 IFVG/扫荡极值 {}，目标优先指向对侧外部流动性（DOL）。",
+                format_price(stop)
+            ),
+        ),
+    };
+    Arc::new(SignalReason {
+        title,
+        context: format!("{pd_ok_label}；{kz_txt}。"),
+        setup,
+        signal_bar: describe_smc_confirm_bar(c, is_long, atr),
+        management,
+        glossary_id: None,
+    })
+}
+
+fn enrich_smc_plan_reason(
+    cand: &SmcPlanCandidate,
+    target: f64,
+    rr_ratio: f64,
+    target_reason: &'static str,
+) -> Arc<SignalReason> {
+    let base = &cand.reason;
+    let sl_pct = ((cand.entry - cand.stop).abs() / cand.entry.max(1e-9)) * 100.0;
+    let tp_pct = ((target - cand.entry).abs() / cand.entry.max(1e-9)) * 100.0;
+    let dir_txt = if cand.is_long { "做多" } else { "做空" };
+    let title = if cand.kind == SmcSignalKind::Confluence {
+        format!("ICT · 2022 + IFVG 双模型共振{dir_txt}")
+    } else {
+        base.title.clone()
+    };
+    Arc::new(SignalReason {
+        title,
+        context: base.context.clone(),
+        setup: base.setup.clone(),
+        signal_bar: base.signal_bar.clone(),
+        management: format!(
+            "参考入场 {}，结构止损 {}（-{:.2}%），目标锚定「{}」{}（+{:.2}%），动态盈亏比 {:.1}R。",
+            format_price(cand.entry),
+            format_price(cand.stop),
+            sl_pct,
+            target_reason,
+            format_price(target),
+            tp_pct,
+            rr_ratio
+        ),
+        glossary_id: base.glossary_id,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_signal_and_candidate(
     signals: &mut Vec<SmcSignal>,
@@ -511,24 +626,38 @@ fn record_signal_and_candidate(
     sens: SmcSensitivity,
     opposing_pool: &[SwingPoint],
     active_zones: &[FvgZone],
+    reason: Arc<SignalReason>,
 ) {
     // 合并同根同向的 2022 + IFVG 共振信号
-    let merged_kind = if let Some(last) = signals
+    let (merged_kind, merged_reason) = if let Some(last) = signals
         .last_mut()
         .filter(|s| s.open_time == c.open_time && s.is_long == is_long)
     {
         if last.kind != kind {
             last.kind = SmcSignalKind::Confluence;
+            let dir_txt = if is_long { "做多" } else { "做空" };
+            let combined = Arc::new(SignalReason {
+                title: format!("ICT · 2022 + IFVG 双模型共振{dir_txt}"),
+                context: last.reason.context.clone(),
+                setup: format!("{} 同时满足：{}", last.reason.setup, reason.setup),
+                signal_bar: reason.signal_bar.clone(),
+                management: reason.management.clone(),
+                glossary_id: None,
+            });
+            last.reason = Arc::clone(&combined);
+            (last.kind, combined)
+        } else {
+            (last.kind, Arc::clone(&last.reason))
         }
-        last.kind
     } else {
         signals.push(SmcSignal {
             kind,
             is_long,
             open_time: c.open_time,
             anchor_price: if is_long { c.low } else { c.high },
+            reason: Arc::clone(&reason),
         });
-        kind
+        (kind, reason)
     };
 
     let entry = c.close;
@@ -577,9 +706,13 @@ fn record_signal_and_candidate(
         dol_swings_len,
         dol_fvgs,
         dol_fvgs_len,
+        reason: merged_reason,
     };
 
-    if let Some(prev) = (*latest_candidate).filter(|p| p.idx == idx && p.is_long == is_long) {
+    if let Some(prev) = latest_candidate
+        .as_ref()
+        .filter(|p| p.idx == idx && p.is_long == is_long)
+    {
         let tighter_stop = if is_long {
             cand.stop.max(prev.stop).min(entry - 0.25 * atr)
         } else {
@@ -899,6 +1032,24 @@ pub fn detect_smc(candles: &[Candle], config: &SmcConfig, fvg_config: &FvgConfig
                         let stop = (setup.pb_extreme.min(setup.fvg_bottom) - 0.15 * atr)
                             .min(c.close - 0.25 * atr)
                             .max(setup.sweep_extreme - 0.15 * atr);
+                        let in_kz = is_in_killzone(c.open_time) || is_in_killzone(setup.sweep_time);
+                        let pd_label = if setup.pb_extreme <= eq {
+                            "回踩落于折价区（Discount）"
+                        } else {
+                            "回踩测试位移 FVG 区域"
+                        };
+                        let reason = build_smc_reason(
+                            SmcSignalKind::Ict2022,
+                            true,
+                            c,
+                            atr,
+                            setup.sweep_extreme,
+                            setup.fvg_bottom,
+                            setup.fvg_top,
+                            stop,
+                            pd_label,
+                            in_kz,
+                        );
                         record_signal_and_candidate(
                             &mut raw_signals,
                             &mut latest_candidate,
@@ -912,6 +1063,7 @@ pub fn detect_smc(candles: &[Candle], config: &SmcConfig, fvg_config: &FvgConfig
                             sens,
                             &bsl_pool,
                             &active_bear_fvgs,
+                            reason,
                         );
                         pending_bull_2022 = None;
                     } else {
@@ -950,6 +1102,24 @@ pub fn detect_smc(candles: &[Candle], config: &SmcConfig, fvg_config: &FvgConfig
                         let stop = (setup.pb_extreme.max(setup.fvg_top) + 0.15 * atr)
                             .max(c.close + 0.25 * atr)
                             .min(setup.sweep_extreme + 0.15 * atr);
+                        let in_kz = is_in_killzone(c.open_time) || is_in_killzone(setup.sweep_time);
+                        let pd_label = if setup.pb_extreme >= eq {
+                            "反抽落于溢价区（Premium）"
+                        } else {
+                            "反抽测试位移 FVG 区域"
+                        };
+                        let reason = build_smc_reason(
+                            SmcSignalKind::Ict2022,
+                            false,
+                            c,
+                            atr,
+                            setup.sweep_extreme,
+                            setup.fvg_bottom,
+                            setup.fvg_top,
+                            stop,
+                            pd_label,
+                            in_kz,
+                        );
                         record_signal_and_candidate(
                             &mut raw_signals,
                             &mut latest_candidate,
@@ -963,6 +1133,7 @@ pub fn detect_smc(candles: &[Candle], config: &SmcConfig, fvg_config: &FvgConfig
                             sens,
                             &ssl_pool,
                             &active_bull_fvgs,
+                            reason,
                         );
                         pending_bear_2022 = None;
                     } else {
@@ -1207,6 +1378,19 @@ pub fn detect_smc(candles: &[Candle], config: &SmcConfig, fvg_config: &FvgConfig
                             .min(c.close - 0.25 * atr)
                             .max(setup.sweep_extreme - 0.15 * atr);
                         let span = (c.high - setup.sweep_extreme).max(atr * 2.0);
+                        let in_kz = is_in_killzone(c.open_time) || is_in_killzone(setup.sweep_time);
+                        let reason = build_smc_reason(
+                            SmcSignalKind::IfvgReversal,
+                            true,
+                            c,
+                            atr,
+                            setup.sweep_extreme,
+                            setup.ifvg_bottom,
+                            setup.ifvg_top,
+                            stop,
+                            "IFVG 回踩确认（极性翻转支撑有效）",
+                            in_kz,
+                        );
                         record_signal_and_candidate(
                             &mut raw_signals,
                             &mut latest_candidate,
@@ -1220,6 +1404,7 @@ pub fn detect_smc(candles: &[Candle], config: &SmcConfig, fvg_config: &FvgConfig
                             sens,
                             &bsl_pool,
                             &active_bear_fvgs,
+                            reason,
                         );
                         pending_bull_ifvg = None;
                     } else {
@@ -1247,6 +1432,19 @@ pub fn detect_smc(candles: &[Candle], config: &SmcConfig, fvg_config: &FvgConfig
                             .max(c.close + 0.25 * atr)
                             .min(setup.sweep_extreme + 0.15 * atr);
                         let span = (setup.sweep_extreme - c.low).max(atr * 2.0);
+                        let in_kz = is_in_killzone(c.open_time) || is_in_killzone(setup.sweep_time);
+                        let reason = build_smc_reason(
+                            SmcSignalKind::IfvgReversal,
+                            false,
+                            c,
+                            atr,
+                            setup.sweep_extreme,
+                            setup.ifvg_bottom,
+                            setup.ifvg_top,
+                            stop,
+                            "IFVG 反抽确认（极性翻转阻力有效）",
+                            in_kz,
+                        );
                         record_signal_and_candidate(
                             &mut raw_signals,
                             &mut latest_candidate,
@@ -1260,6 +1458,7 @@ pub fn detect_smc(candles: &[Candle], config: &SmcConfig, fvg_config: &FvgConfig
                             sens,
                             &ssl_pool,
                             &active_bull_fvgs,
+                            reason,
                         );
                         pending_bear_ifvg = None;
                     } else {
@@ -1280,6 +1479,19 @@ pub fn detect_smc(candles: &[Candle], config: &SmcConfig, fvg_config: &FvgConfig
                     let risk_ok = (c.close - immediate_stop) <= atr * sens.max_risk_atr();
                     if kz_ok && risk_ok && is_strong_ifvg_displacement(c, true, atr, sens) {
                         let span = (c.high - sw.extreme).max(atr * 2.0);
+                        let in_kz = is_in_killzone(c.open_time) || is_in_killzone(sw.sweep_time);
+                        let reason = build_smc_reason(
+                            SmcSignalKind::IfvgReversal,
+                            true,
+                            c,
+                            atr,
+                            sw.extreme,
+                            z.bottom,
+                            z.top,
+                            immediate_stop,
+                            "强位移即时反转突破原看跌缺口",
+                            in_kz,
+                        );
                         record_signal_and_candidate(
                             &mut raw_signals,
                             &mut latest_candidate,
@@ -1293,6 +1505,7 @@ pub fn detect_smc(candles: &[Candle], config: &SmcConfig, fvg_config: &FvgConfig
                             sens,
                             &bsl_pool,
                             &active_bear_fvgs,
+                            reason,
                         );
                         pending_bull_sweep = None;
                         pending_bull_ifvg = None;
@@ -1321,6 +1534,19 @@ pub fn detect_smc(candles: &[Candle], config: &SmcConfig, fvg_config: &FvgConfig
                     let risk_ok = (immediate_stop - c.close) <= atr * sens.max_risk_atr();
                     if kz_ok && risk_ok && is_strong_ifvg_displacement(c, false, atr, sens) {
                         let span = (sw.extreme - c.low).max(atr * 2.0);
+                        let in_kz = is_in_killzone(c.open_time) || is_in_killzone(sw.sweep_time);
+                        let reason = build_smc_reason(
+                            SmcSignalKind::IfvgReversal,
+                            false,
+                            c,
+                            atr,
+                            sw.extreme,
+                            z.bottom,
+                            z.top,
+                            immediate_stop,
+                            "强位移即时反转跌穿原看涨缺口",
+                            in_kz,
+                        );
                         record_signal_and_candidate(
                             &mut raw_signals,
                             &mut latest_candidate,
@@ -1334,6 +1560,7 @@ pub fn detect_smc(candles: &[Candle], config: &SmcConfig, fvg_config: &FvgConfig
                             sens,
                             &ssl_pool,
                             &active_bull_fvgs,
+                            reason,
                         );
                         pending_bear_sweep = None;
                         pending_bear_ifvg = None;
@@ -1404,6 +1631,8 @@ pub fn detect_smc(candles: &[Candle], config: &SmcConfig, fvg_config: &FvgConfig
                     }
                 };
                 if keep {
+                    let plan_reason =
+                        enrich_smc_plan_reason(&cand, target, rr_ratio, target_reason);
                     analysis.latest_plan = Some(SignalTradePlan {
                         source: SignalPlanSource::Smc,
                         strategy_badge: cand.kind.strategy_badge(),
@@ -1418,6 +1647,7 @@ pub fn detect_smc(candles: &[Candle], config: &SmcConfig, fvg_config: &FvgConfig
                         rr_ratio,
                         quality: cand.quality,
                         status,
+                        reason: plan_reason,
                     });
                 }
             }
@@ -1441,7 +1671,11 @@ pub fn draw_smc(
     fvg_config: &FvgConfig,
     cache: &mut SmcCache,
     selected_plan: Option<SignalPlanKey>,
+    reason_open_for_plan: bool,
+    pointer_pos: Option<Pos2>,
+    touch_ui: bool,
     occupied: &mut HashMap<(i64, bool), usize>,
+    signal_hits: &mut Vec<ChartSignalHit>,
     palette: &ThemePalette,
 ) {
     if !smc_config.enabled || candles.len() < 12 {
@@ -1467,6 +1701,10 @@ pub fn draw_smc(
     if smc_config.show_trade_plan {
         if let Some(plan) = &analysis.latest_plan {
             let is_selected = selected_plan == Some(plan.key());
+            let info_hovered = is_selected
+                && pointer_pos.is_some_and(|p| {
+                    plan.hit_test_info_btn(p, plot_rect, transform, interval_ms, touch_ui)
+                });
             draw_signal_trade_plan(
                 painter,
                 plot_rect,
@@ -1474,6 +1712,9 @@ pub fn draw_smc(
                 interval_ms,
                 plan,
                 is_selected,
+                is_selected && reason_open_for_plan,
+                info_hovered,
+                touch_ui,
                 is_dark,
                 palette,
             );
@@ -1644,7 +1885,7 @@ pub fn draw_smc(
         let entry = occupied.entry((sig.open_time, below)).or_insert(0);
         let slot = *entry;
         *entry += 1;
-        draw_signal_pill(
+        if let Some(rect) = draw_signal_pill(
             painter,
             x,
             y,
@@ -1655,7 +1896,15 @@ pub fn draw_smc(
             true,
             is_dark,
             plot_rect,
-        );
+        ) {
+            signal_hits.push(ChartSignalHit {
+                rect,
+                is_long: sig.is_long,
+                badge: sig.kind.strategy_badge(),
+                signal_time: sig.open_time,
+                reason: Arc::clone(&sig.reason),
+            });
+        }
     }
 }
 
@@ -1759,6 +2008,8 @@ mod tests {
         assert_eq!(plan.strategy_badge, "ICT · 2022");
         assert!(plan.rr_ratio >= MIN_DOL_RR);
         assert!(plan.target > plan.entry);
+        assert!(!plan.reason.setup.is_empty());
+        assert!(!plan.reason.management.is_empty());
     }
 
     #[test]

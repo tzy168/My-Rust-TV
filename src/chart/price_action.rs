@@ -1,14 +1,16 @@
 use crate::chart::ema::compute_ema;
 use crate::chart::render::draw_dashed_segment;
 use crate::chart::trade_plan::{
-    draw_signal_trade_plan, SignalPlanKey, SignalPlanSource, SignalTradePlan, TradePlanStatus,
+    draw_signal_trade_plan, SignalPlanKey, SignalPlanSource, SignalReason, SignalTradePlan,
+    TradePlanStatus,
 };
-use crate::model::Candle;
+use crate::model::{format_price, Candle};
 use crate::theme::ThemePalette;
 use crate::transform::ChartTransform;
 use egui::{Color32, FontId, Pos2, Rect, Rounding, Shape, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 const ATR_PERIOD: usize = 14;
 const EMA_PERIOD: usize = 20;
@@ -23,8 +25,20 @@ const MAX_GAP_LINE_AGE: usize = 30;
 const MAX_ACTIVE_PLAN_AGE: usize = 35;
 const MAX_CLOSED_PLAN_AGE: usize = 12;
 const MIN_DYNAMIC_RR: f64 = 1.2;
+const MIN_REVERSAL_RR: f64 = 1.8;
 const MAX_DYNAMIC_RR: f64 = 4.0;
 const MAX_RECENT_SWINGS: usize = 16;
+const MAX_REVERSAL_SIGNALS: usize = 10;
+
+/// 图表上已绘制的单个信号胶囊命中项（用于点击任意信号点查看原因）
+#[derive(Debug, Clone)]
+pub struct ChartSignalHit {
+    pub rect: Rect,
+    pub is_long: bool,
+    pub badge: &'static str,
+    pub signal_time: i64,
+    pub reason: Arc<SignalReason>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PaSensitivity {
@@ -126,6 +140,7 @@ pub struct PriceActionConfig {
     pub show_bo_bp: bool,
     pub show_active_bo: bool,
     pub show_gap_bar: bool,
+    pub show_reversals: bool,
     pub show_trade_plan: bool,
     pub sensitivity: PaSensitivity,
     pub max_hl_signals: usize,
@@ -142,6 +157,7 @@ impl Default for PriceActionConfig {
             show_bo_bp: true,
             show_active_bo: true,
             show_gap_bar: true,
+            show_reversals: true,
             show_trade_plan: true,
             sensitivity: PaSensitivity::Standard,
             max_hl_signals: 16,
@@ -154,8 +170,10 @@ impl Default for PriceActionConfig {
 pub enum BarCountKind {
     H1,
     H2,
+    H3,
     L1,
     L2,
+    L3,
 }
 
 impl BarCountKind {
@@ -163,26 +181,30 @@ impl BarCountKind {
         match self {
             Self::H1 => "H1",
             Self::H2 => "H2",
+            Self::H3 => "H3",
             Self::L1 => "L1",
             Self::L2 => "L2",
+            Self::L3 => "L3",
         }
     }
 
     pub fn is_bull(self) -> bool {
-        matches!(self, Self::H1 | Self::H2)
+        matches!(self, Self::H1 | Self::H2 | Self::H3)
     }
 
     pub fn is_major(self) -> bool {
-        matches!(self, Self::H2 | Self::L2)
+        matches!(self, Self::H2 | Self::H3 | Self::L2 | Self::L3)
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BarCountSignal {
     pub kind: BarCountKind,
     pub open_time: i64,
     pub anchor_price: f64,
     pub near_ema: bool,
+    pub double_flag: bool,
+    pub reason: Arc<SignalReason>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,7 +213,7 @@ pub enum BreakoutKind {
     Bear,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BreakoutPullback {
     pub kind: BreakoutKind,
     pub level: f64,
@@ -201,6 +223,8 @@ pub struct BreakoutPullback {
     pub bp_time: Option<i64>,
     pub bp_anchor: Option<f64>,
     pub end_time: i64,
+    pub bo_reason: Arc<SignalReason>,
+    pub bp_reason: Option<Arc<SignalReason>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,7 +237,7 @@ pub enum GapBarStatus {
     Confirmed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GapBarSignal {
     pub is_bull: bool,
     pub streak_bars: usize,
@@ -223,6 +247,54 @@ pub struct GapBarSignal {
     pub anchor_price: f64,
     pub end_time: i64,
     pub status: GapBarStatus,
+    pub reason: Arc<SignalReason>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReversalKind {
+    /// 主要趋势反转（破线/过均线后测试极值形成更高低点 HL MTR 或更低高点 LH MTR）
+    Mtr,
+    /// 双底 / 双顶反转（二次测试同一水平极值遭拒绝）
+    DoubleExtreme,
+    /// 楔形三推反转（Wedge Top / Bottom，三推耗尽后预期两段式十根调整 TBTL）
+    Wedge,
+    /// 假突破反转（80% 区间惯性原则：突破前极值无跟随迅速收回）
+    FailedBreakout,
+}
+
+impl ReversalKind {
+    pub fn label(self, is_long: bool) -> &'static str {
+        match (self, is_long) {
+            (Self::Mtr, _) => "MTR",
+            (Self::DoubleExtreme, true) => "DB",
+            (Self::DoubleExtreme, false) => "DT",
+            (Self::Wedge, _) => "W3",
+            (Self::FailedBreakout, _) => "FBO",
+        }
+    }
+
+    pub fn plan_label(self, is_long: bool) -> &'static str {
+        self.label(is_long)
+    }
+
+    pub fn glossary_id(self) -> &'static str {
+        match self {
+            Self::Mtr => "mtr",
+            Self::DoubleExtreme => "dt_db",
+            Self::Wedge => "wedge",
+            Self::FailedBreakout => "failed_breakout",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReversalSignal {
+    pub kind: ReversalKind,
+    pub is_long: bool,
+    pub open_time: i64,
+    pub anchor_price: f64,
+    pub ref_level: f64,
+    pub reason: Arc<SignalReason>,
 }
 
 pub type PaTradePlan = SignalTradePlan;
@@ -236,11 +308,18 @@ fn pa_strategy_badge(label: &'static str) -> &'static str {
         "20GB+共振" => "PA · 共振",
         "H2·E" => "PA · H2·E",
         "H2" => "PA · H2",
+        "H3" => "PA · H3楔旗",
         "L2·E" => "PA · L2·E",
         "L2" => "PA · L2",
+        "L3" => "PA · L3楔旗",
         "BP" => "PA · BP",
         "H2+BP" => "PA · H2+BP",
         "L2+BP" => "PA · L2+BP",
+        "MTR" => "PA · MTR",
+        "DB" => "PA · 双底",
+        "DT" => "PA · 双顶",
+        "W3" => "PA · 楔形",
+        "FBO" => "PA · 假突破",
         _ => "PA",
     }
 }
@@ -250,6 +329,7 @@ pub struct PriceActionAnalysis {
     pub bar_counts: Vec<BarCountSignal>,
     pub breakouts: Vec<BreakoutPullback>,
     pub gap_bars: Vec<GapBarSignal>,
+    pub reversals: Vec<ReversalSignal>,
     pub latest_plan: Option<PaTradePlan>,
 }
 
@@ -282,6 +362,7 @@ impl PriceActionCache {
             self.analysis.bar_counts.clear();
             self.analysis.breakouts.clear();
             self.analysis.gap_bars.clear();
+            self.analysis.reversals.clear();
             self.analysis.latest_plan = None;
             return &self.analysis;
         };
@@ -310,6 +391,134 @@ enum TrendBias {
     Neutral,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarketCycle {
+    TightChannel,
+    BroadChannel,
+    TradingRange,
+    Barbwire,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MarketContext {
+    bias: TrendBias,
+    cycle: MarketCycle,
+    is_climax: bool,
+    ema_dist_atr: f64,
+}
+
+impl MarketContext {
+    fn summary(self, is_long: bool) -> String {
+        let dir_txt = match self.bias {
+            TrendBias::Bull => "多头主导（AIL，价格运行于 EMA20 上方）",
+            TrendBias::Bear => "空头主导（AIS，价格受压于 EMA20 下方）",
+            TrendBias::Neutral => "多空均衡（价格围绕 EMA20 反复穿越）",
+        };
+        let cycle_txt = match self.cycle {
+            MarketCycle::TightChannel => "紧密通道 / 强趋势（回撤浅、顺势惯性强）",
+            MarketCycle::BroadChannel => "宽幅通道（顺势仍占优、适合两段回调或边界反转）",
+            MarketCycle::TradingRange => "交易区间（适用 80% 突破失败与 BLSHS 边界法则）",
+            MarketCycle::Barbwire => "铁丝网窄幅纠结区（重叠密集，宜谨慎追突破单）",
+        };
+        let climax_note = if self.is_climax {
+            "；近期远离均线出现高潮放量，需防范动能短期透支"
+        } else if (is_long && self.ema_dist_atr > 2.0) || (!is_long && self.ema_dist_atr < -2.0) {
+            "；价格相对 EMA20 乖离偏大，注意控制追单风险"
+        } else {
+            ""
+        };
+        format!("{dir_txt}；当前阶段：{cycle_txt}{climax_note}。")
+    }
+}
+
+fn describe_signal_bar(c: Candle, is_long: bool, atr: f64) -> String {
+    let range = (c.high - c.low).max(1e-12);
+    let body = (c.close - c.open).abs();
+    let body_pct = ((body / range) * 100.0).round() as u32;
+    let same_dir = if is_long {
+        c.close > c.open
+    } else {
+        c.close < c.open
+    };
+    let close_pos = if is_long {
+        ((c.close - c.low) / range * 100.0).round() as u32
+    } else {
+        ((c.high - c.close) / range * 100.0).round() as u32
+    };
+    let tail_pct = if is_long {
+        ((c.open.min(c.close) - c.low) / range * 100.0).round() as u32
+    } else {
+        ((c.high - c.open.max(c.close)) / range * 100.0).round() as u32
+    };
+    let atr_ratio = range / atr.max(1e-9);
+    let dir_name = if is_long { "看涨" } else { "看跌" };
+    let tail_name = if is_long { "下影线" } else { "上影线" };
+
+    if same_dir && close_pos >= 75 && body_pct >= 50 {
+        format!(
+            "强{dir_name}趋势 K 线（实体占比 {body_pct}%，收盘位于极值 {close_pos}% 处，振幅 {:.1}×ATR），收盘表达坚决。",
+            atr_ratio
+        )
+    } else if tail_pct >= 32 && close_pos >= 60 {
+        format!(
+            "{dir_name}反转 K 线（{tail_name}占 {tail_pct}% 体现拒绝扫损，收盘回到优势侧 {close_pos}% 处，振幅 {:.1}×ATR）。",
+            atr_ratio
+        )
+    } else if same_dir && close_pos >= 50 {
+        format!(
+            "顺向{dir_name} K 线（实体占比 {body_pct}%，收盘位于优势侧 {close_pos}% 处，振幅 {:.1}×ATR）。",
+            atr_ratio
+        )
+    } else {
+        format!(
+            "中性确认 K 线（收盘位于优势侧 {close_pos}% 处，振幅 {:.1}×ATR），宜结合背景与右侧突破确认。",
+            atr_ratio
+        )
+    }
+}
+
+fn enrich_plan_reason(
+    cand: &PlanCandidate,
+    target: f64,
+    rr_ratio: f64,
+    target_reason: &'static str,
+) -> Arc<SignalReason> {
+    let base = &cand.reason;
+    let dir_txt = if cand.is_long { "做多" } else { "做空" };
+    let sl_pct = ((cand.entry - cand.stop).abs() / cand.entry.max(1e-9)) * 100.0;
+    let tp_pct = ((target - cand.entry).abs() / cand.entry.max(1e-9)) * 100.0;
+    let eq_note = if cand.is_reversal {
+        "（阿布反转单胜率约 40%，按交易者方程强制要求盈亏比 ≥ 1.8R）"
+    } else if cand.quality >= 3 {
+        "（多信号同根共振，属于阿布「双重理由入场」高置信顺势机会）"
+    } else {
+        "（顺势结构单，符合正向交易者方程）"
+    };
+    let title = if cand.label.contains('+') {
+        format!("PA · {} 共振{dir_txt}", cand.label)
+    } else {
+        base.title.clone()
+    };
+    Arc::new(SignalReason {
+        title,
+        context: base.context.clone(),
+        setup: base.setup.clone(),
+        signal_bar: base.signal_bar.clone(),
+        management: format!(
+            "参考入场 {}，结构止损 {}（-{:.2}%），目标锚定「{}」{}（+{:.2}%），动态盈亏比 {:.1}R{}。",
+            format_price(cand.entry),
+            format_price(cand.stop),
+            sl_pct,
+            target_reason,
+            format_price(target),
+            tp_pct,
+            rr_ratio,
+            eq_note
+        ),
+        glossary_id: base.glossary_id,
+    })
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SwingPoint {
     idx: usize,
@@ -318,7 +527,7 @@ struct SwingPoint {
     consumed: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct ActiveBreakout {
     kind: BreakoutKind,
     level: f64,
@@ -329,9 +538,19 @@ struct ActiveBreakout {
     bo_extreme: f64,
     pb_extreme: f64,
     touched: bool,
+    follow_through: bool,
+    bo_reason: Arc<SignalReason>,
 }
 
 #[derive(Debug, Clone, Copy)]
+struct MtrWatch {
+    extreme_idx: usize,
+    extreme_price: f64,
+    break_idx: usize,
+    break_extreme: f64,
+}
+
+#[derive(Debug, Clone)]
 struct PlanCandidate {
     idx: usize,
     label: &'static str,
@@ -343,9 +562,11 @@ struct PlanCandidate {
     bo_level: Option<f64>,
     is_gap_bar: bool,
     is_breakout_pb: bool,
+    is_reversal: bool,
     quality: u8,
     opposing_swings: [f64; 4],
     opposing_len: usize,
+    reason: Arc<SignalReason>,
 }
 
 fn push_recent_swing(list: &mut Vec<f64>, price: f64) {
@@ -402,6 +623,11 @@ fn compute_dynamic_target(cand: &PlanCandidate) -> Option<(f64, f64, &'static st
     if risk <= 1e-9 {
         return None;
     }
+    let min_rr = if cand.is_reversal {
+        MIN_REVERSAL_RR
+    } else {
+        MIN_DYNAMIC_RR
+    };
     let dir = if cand.is_long { 1.0 } else { -1.0 };
     let rr_of = |price: f64| -> Option<f64> {
         let dist = (price - cand.entry) * dir;
@@ -421,13 +647,13 @@ fn compute_dynamic_target(cand: &PlanCandidate) -> Option<(f64, f64, &'static st
     let extreme_reason = if cand.is_long { "前高" } else { "前低" };
     let swing_reason = if cand.is_long { "前阻" } else { "前撑" };
 
-    // 在合法盈亏比区间 [MIN_DYNAMIC_RR, MAX_DYNAMIC_RR] 内查找最近的历史阻力/支撑位
+    // 在合法盈亏比区间 [min_rr, MAX_DYNAMIC_RR] 内查找最近的历史阻力/支撑位
     let nearest_valid_swing = cand.opposing_swings[..cand.opposing_len]
         .iter()
         .copied()
         .find_map(|p| {
             let rr = rr_of(p)?;
-            (MIN_DYNAMIC_RR..=MAX_DYNAMIC_RR)
+            (min_rr..=MAX_DYNAMIC_RR)
                 .contains(&rr)
                 .then_some((p, rr, swing_reason))
         });
@@ -442,13 +668,28 @@ fn compute_dynamic_target(cand: &PlanCandidate) -> Option<(f64, f64, &'static st
         ext + dir * leg
     });
 
+    if cand.is_reversal {
+        // 反转形态（MTR / 双顶底 / 楔形 / 假突破）：按阿布交易者方程要求 >= 1.8R，优先对侧波段或等距测量
+        if let Some(sw) = nearest_valid_swing {
+            return Some(sw);
+        }
+        if let Some((ext, rr)) = cand
+            .ref_extreme
+            .and_then(|ext| rr_of(ext).filter(|&r| r >= min_rr).map(|r| (ext, r)))
+        {
+            return Some(cap_target(ext, rr, extreme_reason));
+        }
+        return mm_pb
+            .and_then(|mm| rr_of(mm).filter(|&r| r >= min_rr).map(|r| (mm, r)))
+            .map(|(mm, rr)| cap_target(mm, rr, "等距"));
+    }
+
     if cand.is_gap_bar {
         // 20GB 核心交易逻辑：优先重新测试前高/前低
-        if let Some((ext, rr)) = cand.ref_extreme.and_then(|ext| {
-            rr_of(ext)
-                .filter(|&r| r >= MIN_DYNAMIC_RR)
-                .map(|r| (ext, r))
-        }) {
+        if let Some((ext, rr)) = cand
+            .ref_extreme
+            .and_then(|ext| rr_of(ext).filter(|&r| r >= min_rr).map(|r| (ext, r)))
+        {
             if rr > MAX_DYNAMIC_RR {
                 return nearest_valid_swing.or_else(|| Some(cap_target(ext, rr, extreme_reason)));
             }
@@ -458,17 +699,15 @@ fn compute_dynamic_target(cand: &PlanCandidate) -> Option<(f64, f64, &'static st
             return Some(sw);
         }
         return mm_pb
-            .and_then(|mm| rr_of(mm).filter(|&r| r >= MIN_DYNAMIC_RR).map(|r| (mm, r)))
+            .and_then(|mm| rr_of(mm).filter(|&r| r >= min_rr).map(|r| (mm, r)))
             .map(|(mm, rr)| cap_target(mm, rr, "等距"));
     }
 
     if cand.is_breakout_pb {
         // 突破回调（BP）：优先尊重前方近距阻力/支撑，否则取突破/回踩等距测算目标
         let best_mm = mm_pb
-            .and_then(|p| rr_of(p).filter(|&r| r >= MIN_DYNAMIC_RR).map(|r| (p, r)))
-            .or_else(|| {
-                mm_bo.and_then(|p| rr_of(p).filter(|&r| r >= MIN_DYNAMIC_RR).map(|r| (p, r)))
-            });
+            .and_then(|p| rr_of(p).filter(|&r| r >= min_rr).map(|r| (p, r)))
+            .or_else(|| mm_bo.and_then(|p| rr_of(p).filter(|&r| r >= min_rr).map(|r| (p, r))));
         if let Some((sw_p, sw_rr, sw_reason)) = nearest_valid_swing
             .filter(|&(_, sw_rr, _)| best_mm.is_none_or(|(_, mm_rr)| sw_rr <= mm_rr))
         {
@@ -479,20 +718,15 @@ fn compute_dynamic_target(cand: &PlanCandidate) -> Option<(f64, f64, &'static st
         }
         return cand
             .ref_extreme
-            .and_then(|ext| {
-                rr_of(ext)
-                    .filter(|&r| r >= MIN_DYNAMIC_RR)
-                    .map(|r| (ext, r))
-            })
+            .and_then(|ext| rr_of(ext).filter(|&r| r >= min_rr).map(|r| (ext, r)))
             .map(|(ext, rr)| cap_target(ext, rr, extreme_reason));
     }
 
-    // H2 / H2·E / L2 / L2·E：优先前波段极值，若已贴近则切换前阻/前撑或回调等距目标
-    if let Some((ext, rr)) = cand.ref_extreme.and_then(|ext| {
-        rr_of(ext)
-            .filter(|&r| r >= MIN_DYNAMIC_RR)
-            .map(|r| (ext, r))
-    }) {
+    // H2 / H2·E / H3 / L2 / L2·E / L3：优先前波段极值，若已贴近则切换前阻/前撑或回调等距目标
+    if let Some((ext, rr)) = cand
+        .ref_extreme
+        .and_then(|ext| rr_of(ext).filter(|&r| r >= min_rr).map(|r| (ext, r)))
+    {
         if let Some((sw_p, sw_rr, sw_reason)) =
             nearest_valid_swing.filter(|&(_, sw_rr, _)| sw_rr < rr)
         {
@@ -504,7 +738,7 @@ fn compute_dynamic_target(cand: &PlanCandidate) -> Option<(f64, f64, &'static st
         return Some(sw);
     }
     mm_pb
-        .and_then(|mm| rr_of(mm).filter(|&r| r >= MIN_DYNAMIC_RR).map(|r| (mm, r)))
+        .and_then(|mm| rr_of(mm).filter(|&r| r >= min_rr).map(|r| (mm, r)))
         .map(|(mm, rr)| cap_target(mm, rr, "等距"))
 }
 
@@ -522,10 +756,12 @@ fn try_update_candidate(
     bo_level: Option<f64>,
     is_gap_bar: bool,
     is_breakout_pb: bool,
+    is_reversal: bool,
     quality: u8,
     atr: f64,
     sens: PaSensitivity,
     swings: &[f64],
+    reason: Arc<SignalReason>,
 ) {
     let risk = (entry - stop).abs();
     if risk <= 1e-9 || risk > atr * sens.plan_max_risk_atr() {
@@ -547,24 +783,30 @@ fn try_update_candidate(
         bo_level,
         is_gap_bar,
         is_breakout_pb,
+        is_reversal,
         quality,
         opposing_swings,
         opposing_len,
+        reason,
     };
 
-    // 同根 K 线同方向共振合并：升级为高置信标签并保留更优结构止损
-    if let Some(prev) = (*latest).filter(|p| p.idx == idx && p.is_long == is_long) {
+    // 同根 K 线同方向共振合并：升级为高置信标签并保留更优结构止损（阿布双重理由入场）
+    if let Some(prev) = latest
+        .as_ref()
+        .filter(|p| p.idx == idx && p.is_long == is_long)
+        .cloned()
+    {
         cand.label = if is_gap_bar {
             match prev.label {
-                "H2" | "H2·E" => "20GB+H2",
-                "L2" | "L2·E" => "20GB+L2",
+                "H2" | "H2·E" | "H3" => "20GB+H2",
+                "L2" | "L2·E" | "L3" => "20GB+L2",
                 "BP" => "20GB+BP",
                 _ => "20GB+共振",
             }
         } else if is_breakout_pb {
             match prev.label {
-                "H2" | "H2·E" => "H2+BP",
-                "L2" | "L2·E" => "L2+BP",
+                "H2" | "H2·E" | "H3" => "H2+BP",
+                "L2" | "L2·E" | "L3" => "L2+BP",
                 _ => "BP+共振",
             }
         } else {
@@ -573,7 +815,19 @@ fn try_update_candidate(
         cand.quality = 3;
         cand.is_gap_bar |= prev.is_gap_bar;
         cand.is_breakout_pb |= prev.is_breakout_pb;
+        cand.is_reversal = cand.is_reversal && prev.is_reversal;
         cand.bo_level = cand.bo_level.or(prev.bo_level);
+        // 合并双重共振理由
+        if prev.reason.setup != cand.reason.setup {
+            cand.reason = Arc::new(SignalReason {
+                title: cand.reason.title.clone(),
+                context: cand.reason.context.clone(),
+                setup: format!("双重共振：① {} ② {}", prev.reason.setup, cand.reason.setup),
+                signal_bar: cand.reason.signal_bar.clone(),
+                management: cand.reason.management.clone(),
+                glossary_id: cand.reason.glossary_id.or(prev.reason.glossary_id),
+            });
+        }
         // 同向共振时取更紧但不少于 0.25*ATR 缓冲的止损位
         let tighter_stop = if is_long {
             cand.stop.max(prev.stop).min(entry - 0.25 * atr)
@@ -635,6 +889,7 @@ fn step_gap_bar_side(
     ev: f64,
     atr: f64,
     sens: PaSensitivity,
+    mctx: MarketContext,
     streak: &mut GapStreakTracker,
     pending: &mut Option<PendingGapBar>,
 ) -> Option<(GapBarSignal, f64)> {
@@ -707,6 +962,26 @@ fn step_gap_bar_side(
         if close_ok && resume {
             *pending = None;
             streak.reset();
+            let dir_txt = if is_bull { "做多" } else { "做空" };
+            let ext_txt = if is_bull { "前高" } else { "前低" };
+            let reason = Arc::new(SignalReason {
+                title: format!("PA · 20 根均线缺口{dir_txt} (20GB·{})", p.streak_bars),
+                context: mctx.summary(is_bull),
+                setup: format!(
+                    "价格连续 {} 根 K 线完全脱离 EMA20（20 Gap Bar）后首次回踩均线并企稳，此前踏空的机构资金在 EMA20 顺势介入，按阿布体系预期至少重新测试{} {}。",
+                    p.streak_bars,
+                    ext_txt,
+                    format_price(p.prior_extreme)
+                ),
+                signal_bar: describe_signal_bar(c, is_bull, atr),
+                management: format!(
+                    "结构止损参考回踩极值 {} 外留 ATR 缓冲，第一目标回测{} {}。",
+                    format_price(p.pb_extreme),
+                    ext_txt,
+                    format_price(p.prior_extreme)
+                ),
+                glossary_id: Some("gap_bar_20"),
+            });
             let sig = GapBarSignal {
                 is_bull,
                 streak_bars: p.streak_bars,
@@ -716,6 +991,7 @@ fn step_gap_bar_side(
                 anchor_price: pb_px,
                 end_time: c.open_time,
                 status: GapBarStatus::Confirmed,
+                reason,
             };
             return Some((sig, p.pb_extreme));
         }
@@ -778,6 +1054,26 @@ fn step_gap_bar_side(
 
         if close_right_side && (body_bounce || pin_bounce) {
             streak.reset();
+            let dir_txt = if is_bull { "做多" } else { "做空" };
+            let ext_txt = if is_bull { "前高" } else { "前低" };
+            let reason = Arc::new(SignalReason {
+                title: format!("PA · 20 根均线缺口{dir_txt} (20GB·{})", p.streak_bars),
+                context: mctx.summary(is_bull),
+                setup: format!(
+                    "价格连续 {} 根 K 线脱离 EMA20 后首次触及均线即当根强势拒绝拉回，机构顺势承接意愿强，预期优先测试{} {}。",
+                    p.streak_bars,
+                    ext_txt,
+                    format_price(p.prior_extreme)
+                ),
+                signal_bar: describe_signal_bar(c, is_bull, atr),
+                management: format!(
+                    "结构止损参考回踩极值 {} 外留 ATR 缓冲，第一目标回测{} {}。",
+                    format_price(p.pb_extreme),
+                    ext_txt,
+                    format_price(p.prior_extreme)
+                ),
+                glossary_id: Some("gap_bar_20"),
+            });
             let sig = GapBarSignal {
                 is_bull,
                 streak_bars: p.streak_bars,
@@ -787,6 +1083,7 @@ fn step_gap_bar_side(
                 anchor_price: pb_px,
                 end_time: c.open_time,
                 status: GapBarStatus::Confirmed,
+                reason,
             };
             return Some((sig, p.pb_extreme));
         }
@@ -808,6 +1105,7 @@ struct PullbackTracker {
     active: bool,
     leg_extreme: f64,
     pb_extreme: f64,
+    leg1_extreme: Option<f64>,
     count: u8,
     waiting_new_leg: bool,
     bars: usize,
@@ -816,9 +1114,120 @@ struct PullbackTracker {
 impl PullbackTracker {
     fn reset_pullback(&mut self) {
         self.active = false;
+        self.leg1_extreme = None;
         self.count = 0;
         self.waiting_new_leg = false;
         self.bars = 0;
+    }
+}
+
+fn is_barbwire_at(candles: &[Candle], ema: &[f64], atr: f64, idx: usize) -> bool {
+    if idx < 3 || atr <= 1e-9 {
+        return false;
+    }
+    let slice = &candles[idx - 2..=idx];
+    let mut doji_count = 0usize;
+    let mut overlap_pairs = 0usize;
+    let mut near_ema_count = 0usize;
+    for (k, &bar) in slice.iter().enumerate() {
+        let range = (bar.high - bar.low).max(1e-12);
+        let body = (bar.close - bar.open).abs();
+        if range > 1.35 * atr {
+            return false;
+        }
+        if body / range <= 0.42 {
+            doji_count += 1;
+        }
+        if let Some(ev) = ema_at(ema, idx - 2 + k) {
+            if bar.low <= ev + 0.35 * atr && bar.high >= ev - 0.35 * atr {
+                near_ema_count += 1;
+            }
+        }
+        if k > 0 {
+            let prev = slice[k - 1];
+            let ov_hi = bar.high.min(prev.high);
+            let ov_lo = bar.low.max(prev.low);
+            let union = (bar.high.max(prev.high) - bar.low.min(prev.low)).max(1e-12);
+            if ov_hi > ov_lo && (ov_hi - ov_lo) / union >= 0.55 {
+                overlap_pairs += 1;
+            }
+        }
+    }
+    let total_hi = slice
+        .iter()
+        .map(|b| b.high)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let total_lo = slice.iter().map(|b| b.low).fold(f64::INFINITY, f64::min);
+    doji_count >= 1
+        && overlap_pairs == 2
+        && near_ema_count >= 2
+        && (total_hi - total_lo) <= 1.75 * atr
+}
+
+fn detect_market_context(candles: &[Candle], ema: &[f64], atr: f64, idx: usize) -> MarketContext {
+    let bias = trend_bias_at(candles, ema, atr, idx);
+    let c = candles[idx];
+    let ema_now = ema_at(ema, idx);
+    let ema_dist_atr = ema_now.map_or(0.0, |ev| (c.close - ev) / atr.max(1e-9));
+    let range = (c.high - c.low).max(1e-12);
+    let body = (c.close - c.open).abs();
+    let is_climax = range >= 2.25 * atr && body / range >= 0.55 && ema_dist_atr.abs() >= 2.2;
+
+    if is_barbwire_at(candles, ema, atr, idx) {
+        return MarketContext {
+            bias,
+            cycle: MarketCycle::Barbwire,
+            is_climax,
+            ema_dist_atr,
+        };
+    }
+
+    let cycle = if idx < EMA_PERIOD + 3 {
+        MarketCycle::TradingRange
+    } else {
+        let win_start = idx.saturating_sub(9).max(EMA_PERIOD - 1);
+        let win_len = idx - win_start + 1;
+        let mut same_side = 0usize;
+        let mut gap_bars = 0usize;
+        for (k, bar) in candles.iter().enumerate().take(idx + 1).skip(win_start) {
+            if let Some(ev) = ema_at(ema, k) {
+                match bias {
+                    TrendBias::Bull => {
+                        if bar.close > ev {
+                            same_side += 1;
+                        }
+                        if bar.low > ev {
+                            gap_bars += 1;
+                        }
+                    }
+                    TrendBias::Bear => {
+                        if bar.close < ev {
+                            same_side += 1;
+                        }
+                        if bar.high < ev {
+                            gap_bars += 1;
+                        }
+                    }
+                    TrendBias::Neutral => {}
+                }
+            }
+        }
+        match bias {
+            TrendBias::Bull | TrendBias::Bear
+                if same_side * 10 >= win_len * 8 && gap_bars * 10 >= win_len * 6 =>
+            {
+                MarketCycle::TightChannel
+            }
+            TrendBias::Bull | TrendBias::Bear => MarketCycle::BroadChannel,
+            TrendBias::Neutral => MarketCycle::TradingRange,
+        }
+    };
+
+    MarketContext {
+        bias,
+        cycle,
+        is_climax,
+        ema_dist_atr,
     }
 }
 
@@ -936,9 +1345,11 @@ fn is_bear_signal_quality(c: Candle) -> bool {
 }
 
 /// 扫描 K 线序列，识别 Al Brooks Price Action 核心结构：
-/// - H1/H2（多头回调数 K 线买点）与 L1/L2（空头反弹数 K 线卖点）
-/// - 突破回调（BO/BP：强突破前波段高低点 → 回踩测试突破位 → 顺势恢复）
+/// - 市场周期与背景（紧通道 / 宽通道 / 交易区间 / 铁丝网 Barbwire / 高潮耗尽）
+/// - H1/H2/H3（多头回调数 K 线与楔形牛旗）与 L1/L2/L3（空头反弹数 K 线与楔形熊旗）
+/// - 突破回调（BO/BP：强突破 + 跟随 K 线 FT → 浅幅回踩突破位/EMA20 → 顺势恢复）
 /// - 20 根均线缺口（20GB：连续 ≥20 根不碰 EMA20 后首次回踩 EMA20 的高胜率顺势信号）
+/// - 经典反转形态（MTR 主要趋势反转 / 双底双顶 DB·DT / 三推楔形 W3 / 80% 区间假突破 FBO）
 ///
 /// 当 `config.ema_filter` 开启时，结合 EMA20 方向与斜率过滤 H/L 与 BO/BP 的逆势噪声信号。
 pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> PriceActionAnalysis {
@@ -960,16 +1371,25 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
     let mut last_swing_low: Option<SwingPoint> = None;
     let mut recent_swing_highs: Vec<f64> = Vec::with_capacity(MAX_RECENT_SWINGS);
     let mut recent_swing_lows: Vec<f64> = Vec::with_capacity(MAX_RECENT_SWINGS);
+    let mut swing_high_pts: Vec<SwingPoint> = Vec::with_capacity(8);
+    let mut swing_low_pts: Vec<SwingPoint> = Vec::with_capacity(8);
     let mut active_bull_bo: Option<ActiveBreakout> = None;
     let mut active_bear_bo: Option<ActiveBreakout> = None;
     let mut bull_gap_streak = GapStreakTracker::default();
     let mut bear_gap_streak = GapStreakTracker::default();
     let mut pending_bull_gb: Option<PendingGapBar> = None;
     let mut pending_bear_gb: Option<PendingGapBar> = None;
+    let mut bull_mtr_watch: Option<MtrWatch> = None;
+    let mut bear_mtr_watch: Option<MtrWatch> = None;
+    let mut last_wedge_top_idx: usize = 0;
+    let mut last_wedge_bot_idx: usize = 0;
+    let mut last_fbo_high_idx: usize = 0;
+    let mut last_fbo_low_idx: usize = 0;
 
     let mut raw_counts: Vec<BarCountSignal> = Vec::new();
     let mut raw_breakouts: Vec<BreakoutPullback> = Vec::new();
     let mut raw_gap_bars: Vec<(usize, GapBarSignal)> = Vec::new();
+    let mut raw_reversals: Vec<ReversalSignal> = Vec::new();
     let mut latest_candidate: Option<PlanCandidate> = None;
 
     for i in 1..candles.len() {
@@ -978,7 +1398,9 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
         let atr = atr_series[i].max(1e-9);
         let ema_now = ema_at(&ema, i);
         let ema_prev4 = i.checked_sub(4).and_then(|k| ema_at(&ema, k));
-        let bias = trend_bias_at(candles, &ema, atr, i);
+        let mctx = detect_market_context(candles, &ema, atr, i);
+        let bias = mctx.bias;
+        let in_barbwire = mctx.cycle == MarketCycle::Barbwire;
 
         // ------------------------------------------------------------------
         // 1. 因果 Swing High / Swing Low 提取（左 5 根 + 右 2 根确认，无未来函数）
@@ -989,48 +1411,50 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
             let is_sh = (p - SWING_LEFT..p).all(|k| pc.high > candles[k].high)
                 && (p + 1..=i).all(|k| pc.high >= candles[k].high);
             if is_sh {
-                last_swing_high = Some(SwingPoint {
+                let sp = SwingPoint {
                     idx: p,
                     time: pc.open_time,
                     price: pc.high,
                     consumed: false,
-                });
+                };
+                last_swing_high = Some(sp);
                 push_recent_swing(&mut recent_swing_highs, pc.high);
+                swing_high_pts.push(sp);
+                if swing_high_pts.len() > 6 {
+                    swing_high_pts.remove(0);
+                }
             }
             let is_sl = (p - SWING_LEFT..p).all(|k| pc.low < candles[k].low)
                 && (p + 1..=i).all(|k| pc.low <= candles[k].low);
             if is_sl {
-                last_swing_low = Some(SwingPoint {
+                let sp = SwingPoint {
                     idx: p,
                     time: pc.open_time,
                     price: pc.low,
                     consumed: false,
-                });
+                };
+                last_swing_low = Some(sp);
                 push_recent_swing(&mut recent_swing_lows, pc.low);
+                swing_low_pts.push(sp);
+                if swing_low_pts.len() > 6 {
+                    swing_low_pts.remove(0);
+                }
             }
         }
 
         // ------------------------------------------------------------------
-        // 2. H1 / H2 & L1 / L2 逐根状态机
+        // 2. H1 / H2 / H3 & L1 / L2 / L3 逐根数 K 状态机
         // ------------------------------------------------------------------
         if config.show_h1_l1 || config.show_h2_l2 {
-            let allow_bull = if config.ema_filter {
-                bias == TrendBias::Bull
-            } else {
-                true
-            };
-            let allow_bear = if config.ema_filter {
-                bias == TrendBias::Bear
-            } else {
-                true
-            };
+            let allow_bull = !config.ema_filter || bias == TrendBias::Bull;
+            let allow_bear = !config.ema_filter || bias == TrendBias::Bear;
 
             // 非 EMA 过滤模式下，外包 K 线按实体方向决断，避免同一根 K 线同时打 H/L
             let outside_bar = c.high > prev.high && c.low < prev.low;
             let prefer_bull_outside = !outside_bar || c.close >= c.open;
             let prefer_bear_outside = !outside_bar || c.close < c.open;
 
-            // --- 多头回调计数 (H1 / H2) ---
+            // --- 多头回调计数 (H1 / H2 / H3 楔形牛旗) ---
             if allow_bull {
                 if bull_pb.leg_extreme == 0.0 {
                     let lookback = i.saturating_sub(5);
@@ -1048,7 +1472,7 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                     if bull_pb.bars > MAX_PULLBACK_BARS || broken_ema {
                         bull_pb.reset_pullback();
                     } else {
-                        if bull_pb.count == 1
+                        if (bull_pb.count == 1 || bull_pb.count == 2)
                             && bull_pb.waiting_new_leg
                             && (c.low < prev.low || (c.close < c.open && c.high <= prev.high))
                         {
@@ -1065,45 +1489,161 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                             let near_ema = ema_now.is_some_and(|ev| {
                                 bull_pb.pb_extreme <= ev + 0.35 * atr && c.close >= ev - 0.25 * atr
                             });
+                            let double_flag = bull_pb.count == 2
+                                && bull_pb.leg1_extreme.is_some_and(|l1| {
+                                    (bull_pb.pb_extreme - l1).abs() <= 0.45 * atr
+                                });
+
                             if bull_pb.count == 1 {
+                                bull_pb.leg1_extreme = Some(bull_pb.pb_extreme);
                                 if config.show_h1_l1 {
+                                    let reason = Arc::new(SignalReason {
+                                        title: "PA · H1 首次顺势回调恢复".into(),
+                                        context: mctx.summary(true),
+                                        setup: if mctx.cycle == MarketCycle::TightChannel {
+                                            "紧密多头通道中浅幅回调后，第一根向上突破前 K 高点尝试恢复涨势（H1），在强趋势中 H1 常直接延续主趋势。".into()
+                                        } else {
+                                            "上涨回调中首次向上突破前 K 高点（H1）。若当前处于宽通道或回调刚起步，建议观察是否演变为两段式 H2 再确认。".into()
+                                        },
+                                        signal_bar: describe_signal_bar(c, true, atr),
+                                        management: format!(
+                                            "H1 属首次尝试信号，回调低点 {} 为结构参考，优先结合强紧通道背景使用。",
+                                            format_price(bull_pb.pb_extreme)
+                                        ),
+                                        glossary_id: Some("h1_l1"),
+                                    });
                                     raw_counts.push(BarCountSignal {
                                         kind: BarCountKind::H1,
                                         open_time: c.open_time,
                                         anchor_price: c.low,
                                         near_ema,
+                                        double_flag: false,
+                                        reason,
                                     });
                                 }
                                 bull_pb.waiting_new_leg = true;
                             } else if bull_pb.count == 2 {
                                 if config.show_h2_l2 {
+                                    let ema_note = if near_ema {
+                                        "并精准回踩 EMA20 获动态支撑"
+                                    } else {
+                                        "且保持在上升结构上方"
+                                    };
+                                    let flag_note = if double_flag {
+                                        "（构成经典双底牛旗 Double Bottom Bull Flag）"
+                                    } else {
+                                        "（标准两段式 ABC 回调）"
+                                    };
+                                    let reason = Arc::new(SignalReason {
+                                        title: if near_ema {
+                                            "PA · H2·E 均线二次回调做多".into()
+                                        } else {
+                                            "PA · H2 二段式回调做多".into()
+                                        },
+                                        context: mctx.summary(true),
+                                        setup: format!(
+                                            "H1 首次尝试后走出第二段回调{flag_note}，{ema_note}，再次向上突破前 K 高点确认恢复多头——阿布课程最核心的高胜率顺势买点。"
+                                        ),
+                                        signal_bar: describe_signal_bar(c, true, atr),
+                                        management: format!(
+                                            "回调极值 {} 下方为结构止损参考，第一目标看向前波段高点 {} 或回调等距延伸。",
+                                            format_price(bull_pb.pb_extreme),
+                                            format_price(bull_pb.leg_extreme)
+                                        ),
+                                        glossary_id: Some("h2_l2"),
+                                    });
                                     raw_counts.push(BarCountSignal {
                                         kind: BarCountKind::H2,
                                         open_time: c.open_time,
                                         anchor_price: c.low,
                                         near_ema,
+                                        double_flag,
+                                        reason: Arc::clone(&reason),
                                     });
-                                    let entry = c.close;
-                                    let stop =
-                                        (bull_pb.pb_extreme - 0.15 * atr).min(entry - 0.25 * atr);
-                                    try_update_candidate(
-                                        &mut latest_candidate,
-                                        i,
-                                        c,
-                                        if near_ema { "H2·E" } else { "H2" },
-                                        true,
-                                        entry,
-                                        stop,
-                                        bull_pb.pb_extreme,
-                                        Some(bull_pb.leg_extreme),
-                                        None,
-                                        false,
-                                        false,
-                                        if near_ema { 2 } else { 1 },
-                                        atr,
-                                        sens,
-                                        &recent_swing_highs,
-                                    );
+                                    if !in_barbwire {
+                                        let entry = c.close;
+                                        let stop = (bull_pb.pb_extreme - 0.15 * atr)
+                                            .min(entry - 0.25 * atr);
+                                        let quality = if near_ema && double_flag {
+                                            3
+                                        } else if near_ema || double_flag {
+                                            2
+                                        } else {
+                                            1
+                                        };
+                                        try_update_candidate(
+                                            &mut latest_candidate,
+                                            i,
+                                            c,
+                                            if near_ema { "H2·E" } else { "H2" },
+                                            true,
+                                            entry,
+                                            stop,
+                                            bull_pb.pb_extreme,
+                                            Some(bull_pb.leg_extreme),
+                                            None,
+                                            false,
+                                            false,
+                                            false,
+                                            quality,
+                                            atr,
+                                            sens,
+                                            &recent_swing_highs,
+                                            reason,
+                                        );
+                                    }
+                                }
+                                bull_pb.waiting_new_leg = true;
+                            } else if bull_pb.count == 3 {
+                                if config.show_h2_l2 {
+                                    let reason = Arc::new(SignalReason {
+                                        title: "PA · H3 楔形牛旗做多".into(),
+                                        context: mctx.summary(true),
+                                        setup: format!(
+                                            "上涨趋势回调走出三段下推（H3 / Wedge Bull Flag）{}，空头三推回撤动能耗尽后再次向上突破前 K 高点恢复多头。",
+                                            if near_ema { "并回踩 EMA20 企稳" } else { "" }
+                                        ),
+                                        signal_bar: describe_signal_bar(c, true, atr),
+                                        management: format!(
+                                            "结构止损参考三推低点 {} 下方，目标回测前波段高点 {}。",
+                                            format_price(bull_pb.pb_extreme),
+                                            format_price(bull_pb.leg_extreme)
+                                        ),
+                                        glossary_id: Some("h3_l3"),
+                                    });
+                                    raw_counts.push(BarCountSignal {
+                                        kind: BarCountKind::H3,
+                                        open_time: c.open_time,
+                                        anchor_price: c.low,
+                                        near_ema,
+                                        double_flag: false,
+                                        reason: Arc::clone(&reason),
+                                    });
+                                    if !in_barbwire {
+                                        let entry = c.close;
+                                        let stop = (bull_pb.pb_extreme - 0.15 * atr)
+                                            .min(entry - 0.25 * atr);
+                                        try_update_candidate(
+                                            &mut latest_candidate,
+                                            i,
+                                            c,
+                                            "H3",
+                                            true,
+                                            entry,
+                                            stop,
+                                            bull_pb.pb_extreme,
+                                            Some(bull_pb.leg_extreme),
+                                            None,
+                                            false,
+                                            false,
+                                            false,
+                                            if near_ema { 2 } else { 1 },
+                                            atr,
+                                            sens,
+                                            &recent_swing_highs,
+                                            reason,
+                                        );
+                                    }
                                 }
                                 bull_pb.reset_pullback();
                             }
@@ -1118,6 +1658,7 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                 } else if !bull_pb.active && (c.low < prev.low || c.high < prev.high) {
                     bull_pb.active = true;
                     bull_pb.pb_extreme = c.low;
+                    bull_pb.leg1_extreme = None;
                     bull_pb.count = 0;
                     bull_pb.waiting_new_leg = false;
                     bull_pb.bars = 1;
@@ -1127,7 +1668,7 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                 bull_pb.leg_extreme = 0.0;
             }
 
-            // --- 空头反弹计数 (L1 / L2) ---
+            // --- 空头反弹计数 (L1 / L2 / L3 楔形熊旗) ---
             if allow_bear {
                 if bear_pb.leg_extreme == 0.0 {
                     let lookback = i.saturating_sub(5);
@@ -1145,7 +1686,7 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                     if bear_pb.bars > MAX_PULLBACK_BARS || broken_ema {
                         bear_pb.reset_pullback();
                     } else {
-                        if bear_pb.count == 1
+                        if (bear_pb.count == 1 || bear_pb.count == 2)
                             && bear_pb.waiting_new_leg
                             && (c.high > prev.high || (c.close > c.open && c.low >= prev.low))
                         {
@@ -1162,45 +1703,161 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                             let near_ema = ema_now.is_some_and(|ev| {
                                 bear_pb.pb_extreme >= ev - 0.35 * atr && c.close <= ev + 0.25 * atr
                             });
+                            let double_flag = bear_pb.count == 2
+                                && bear_pb.leg1_extreme.is_some_and(|l1| {
+                                    (bear_pb.pb_extreme - l1).abs() <= 0.45 * atr
+                                });
+
                             if bear_pb.count == 1 {
+                                bear_pb.leg1_extreme = Some(bear_pb.pb_extreme);
                                 if config.show_h1_l1 {
+                                    let reason = Arc::new(SignalReason {
+                                        title: "PA · L1 首次顺势反弹恢复".into(),
+                                        context: mctx.summary(false),
+                                        setup: if mctx.cycle == MarketCycle::TightChannel {
+                                            "紧密空头通道中浅幅反弹后，第一根向下跌破前 K 低点尝试恢复跌势（L1），强空趋势中 L1 常直接续跌。".into()
+                                        } else {
+                                            "下跌反弹中首次跌破前 K 低点（L1）。若处于宽通道中，等待二段式反弹 L2 确认通常胜率更高。".into()
+                                        },
+                                        signal_bar: describe_signal_bar(c, false, atr),
+                                        management: format!(
+                                            "L1 属首次恢复信号，反弹高点 {} 上方为结构参考。",
+                                            format_price(bear_pb.pb_extreme)
+                                        ),
+                                        glossary_id: Some("h1_l1"),
+                                    });
                                     raw_counts.push(BarCountSignal {
                                         kind: BarCountKind::L1,
                                         open_time: c.open_time,
                                         anchor_price: c.high,
                                         near_ema,
+                                        double_flag: false,
+                                        reason,
                                     });
                                 }
                                 bear_pb.waiting_new_leg = true;
                             } else if bear_pb.count == 2 {
                                 if config.show_h2_l2 {
+                                    let ema_note = if near_ema {
+                                        "并精准回测 EMA20 受动态压制"
+                                    } else {
+                                        "且保持在空头结构下方"
+                                    };
+                                    let flag_note = if double_flag {
+                                        "（构成经典双顶熊旗 Double Top Bear Flag）"
+                                    } else {
+                                        "（标准两段式 ABC 反弹）"
+                                    };
+                                    let reason = Arc::new(SignalReason {
+                                        title: if near_ema {
+                                            "PA · L2·E 均线二次反弹做空".into()
+                                        } else {
+                                            "PA · L2 二段式反弹做空".into()
+                                        },
+                                        context: mctx.summary(false),
+                                        setup: format!(
+                                            "L1 首次下破后再走第二段反弹{flag_note}，{ema_note}，再次向下跌破前 K 低点确认恢复空头——阿布体系经典高胜率顺势卖点。"
+                                        ),
+                                        signal_bar: describe_signal_bar(c, false, atr),
+                                        management: format!(
+                                            "反弹极值 {} 上方为结构止损参考，目标看向前波段低点 {} 或反弹等距延伸。",
+                                            format_price(bear_pb.pb_extreme),
+                                            format_price(bear_pb.leg_extreme)
+                                        ),
+                                        glossary_id: Some("h2_l2"),
+                                    });
                                     raw_counts.push(BarCountSignal {
                                         kind: BarCountKind::L2,
                                         open_time: c.open_time,
                                         anchor_price: c.high,
                                         near_ema,
+                                        double_flag,
+                                        reason: Arc::clone(&reason),
                                     });
-                                    let entry = c.close;
-                                    let stop =
-                                        (bear_pb.pb_extreme + 0.15 * atr).max(entry + 0.25 * atr);
-                                    try_update_candidate(
-                                        &mut latest_candidate,
-                                        i,
-                                        c,
-                                        if near_ema { "L2·E" } else { "L2" },
-                                        false,
-                                        entry,
-                                        stop,
-                                        bear_pb.pb_extreme,
-                                        Some(bear_pb.leg_extreme),
-                                        None,
-                                        false,
-                                        false,
-                                        if near_ema { 2 } else { 1 },
-                                        atr,
-                                        sens,
-                                        &recent_swing_lows,
-                                    );
+                                    if !in_barbwire {
+                                        let entry = c.close;
+                                        let stop = (bear_pb.pb_extreme + 0.15 * atr)
+                                            .max(entry + 0.25 * atr);
+                                        let quality = if near_ema && double_flag {
+                                            3
+                                        } else if near_ema || double_flag {
+                                            2
+                                        } else {
+                                            1
+                                        };
+                                        try_update_candidate(
+                                            &mut latest_candidate,
+                                            i,
+                                            c,
+                                            if near_ema { "L2·E" } else { "L2" },
+                                            false,
+                                            entry,
+                                            stop,
+                                            bear_pb.pb_extreme,
+                                            Some(bear_pb.leg_extreme),
+                                            None,
+                                            false,
+                                            false,
+                                            false,
+                                            quality,
+                                            atr,
+                                            sens,
+                                            &recent_swing_lows,
+                                            reason,
+                                        );
+                                    }
+                                }
+                                bear_pb.waiting_new_leg = true;
+                            } else if bear_pb.count == 3 {
+                                if config.show_h2_l2 {
+                                    let reason = Arc::new(SignalReason {
+                                        title: "PA · L3 楔形熊旗做空".into(),
+                                        context: mctx.summary(false),
+                                        setup: format!(
+                                            "下跌趋势反弹走出三段上推（L3 / Wedge Bear Flag）{}，多头反弹动能耗尽后再次向下跌破前 K 低点恢复空头。",
+                                            if near_ema { "并受阻于 EMA20" } else { "" }
+                                        ),
+                                        signal_bar: describe_signal_bar(c, false, atr),
+                                        management: format!(
+                                            "结构止损参考三推高点 {} 上方，目标回测前波段低点 {}。",
+                                            format_price(bear_pb.pb_extreme),
+                                            format_price(bear_pb.leg_extreme)
+                                        ),
+                                        glossary_id: Some("h3_l3"),
+                                    });
+                                    raw_counts.push(BarCountSignal {
+                                        kind: BarCountKind::L3,
+                                        open_time: c.open_time,
+                                        anchor_price: c.high,
+                                        near_ema,
+                                        double_flag: false,
+                                        reason: Arc::clone(&reason),
+                                    });
+                                    if !in_barbwire {
+                                        let entry = c.close;
+                                        let stop = (bear_pb.pb_extreme + 0.15 * atr)
+                                            .max(entry + 0.25 * atr);
+                                        try_update_candidate(
+                                            &mut latest_candidate,
+                                            i,
+                                            c,
+                                            "L3",
+                                            false,
+                                            entry,
+                                            stop,
+                                            bear_pb.pb_extreme,
+                                            Some(bear_pb.leg_extreme),
+                                            None,
+                                            false,
+                                            false,
+                                            false,
+                                            if near_ema { 2 } else { 1 },
+                                            atr,
+                                            sens,
+                                            &recent_swing_lows,
+                                            reason,
+                                        );
+                                    }
                                 }
                                 bear_pb.reset_pullback();
                             }
@@ -1214,6 +1871,7 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                 } else if !bear_pb.active && (c.high > prev.high || c.low > prev.low) {
                     bear_pb.active = true;
                     bear_pb.pb_extreme = c.high;
+                    bear_pb.leg1_extreme = None;
                     bear_pb.count = 0;
                     bear_pb.waiting_new_leg = false;
                     bear_pb.bars = 1;
@@ -1225,16 +1883,19 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
         }
 
         // ------------------------------------------------------------------
-        // 3. 突破回调（BO / BP）追踪与检测
+        // 3. 突破回调（BO / BP）追踪与检测（含跟随 K 线 FT 评估）
         // ------------------------------------------------------------------
         if config.show_bo_bp {
             // 3a. 推进活跃看涨突破 -> 等待回踩测试与恢复确认
-            if let Some(mut bo) = active_bull_bo {
+            if let Some(mut bo) = active_bull_bo.take() {
                 let age = i.saturating_sub(bo.bo_idx);
+                if age == 1 && c.close > c.open && c.close >= prev.close {
+                    bo.follow_through = true;
+                }
                 let ema_invalid =
                     config.ema_filter && ema_now.is_some_and(|ev| c.close < ev - 0.75 * atr);
                 if age > MAX_BO_AGE_BARS || c.close < bo.level - 0.55 * atr || ema_invalid {
-                    active_bull_bo = None;
+                    // 假突破或深度回撤失效
                 } else {
                     bo.bo_extreme = bo.bo_extreme.max(c.high);
                     bo.pb_extreme = bo.pb_extreme.min(c.low);
@@ -1253,6 +1914,25 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                         && ((c.close > c.open && (c.close - c.low) / range >= 0.50)
                             || (c.high > prev.high && is_bull_signal_quality(c)));
                     if resumed {
+                        let ft_note = if bo.follow_through {
+                            "突破后伴随有效跟随 K 线（FT），"
+                        } else {
+                            ""
+                        };
+                        let bp_reason = Arc::new(SignalReason {
+                            title: "PA · 突破回调确认做多 (BO PB)".into(),
+                            context: mctx.summary(true),
+                            setup: format!(
+                                "价格强势向上突破前波段高点 {}，{ft_note}随后浅幅回踩突破位/EMA20（未跌回原区间）并收阳恢复——被套空头保本平仓与踏空多头合力推动。",
+                                format_price(bo.level)
+                            ),
+                            signal_bar: describe_signal_bar(c, true, atr),
+                            management: format!(
+                                "止损锚定回踩低点/突破位 {} 下方，目标按突破等距测算（Measured Move）或前方阻力位自动推导。",
+                                format_price(bo.pb_extreme.min(bo.level))
+                            ),
+                            glossary_id: Some("bo_pb"),
+                        });
                         raw_breakouts.push(BreakoutPullback {
                             kind: BreakoutKind::Bull,
                             level: bo.level,
@@ -1262,29 +1942,34 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                             bp_time: Some(c.open_time),
                             bp_anchor: Some(c.low),
                             end_time: c.open_time,
+                            bo_reason: bo.bo_reason,
+                            bp_reason: Some(Arc::clone(&bp_reason)),
                         });
-                        let entry = c.close;
-                        let stop =
-                            (bo.pb_extreme.min(bo.level) - 0.15 * atr).min(entry - 0.25 * atr);
-                        try_update_candidate(
-                            &mut latest_candidate,
-                            i,
-                            c,
-                            "BP",
-                            true,
-                            entry,
-                            stop,
-                            bo.pb_extreme,
-                            Some(bo.bo_extreme),
-                            Some(bo.level),
-                            false,
-                            true,
-                            2,
-                            atr,
-                            sens,
-                            &recent_swing_highs,
-                        );
-                        active_bull_bo = None;
+                        if !in_barbwire {
+                            let entry = c.close;
+                            let stop =
+                                (bo.pb_extreme.min(bo.level) - 0.15 * atr).min(entry - 0.25 * atr);
+                            try_update_candidate(
+                                &mut latest_candidate,
+                                i,
+                                c,
+                                "BP",
+                                true,
+                                entry,
+                                stop,
+                                bo.pb_extreme,
+                                Some(bo.bo_extreme),
+                                Some(bo.level),
+                                false,
+                                true,
+                                false,
+                                if bo.follow_through { 3 } else { 2 },
+                                atr,
+                                sens,
+                                &recent_swing_highs,
+                                bp_reason,
+                            );
+                        }
                     } else {
                         active_bull_bo = Some(bo);
                     }
@@ -1292,12 +1977,15 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
             }
 
             // 3b. 推进活跃看跌突破 -> 等待回踩测试与恢复确认
-            if let Some(mut bo) = active_bear_bo {
+            if let Some(mut bo) = active_bear_bo.take() {
                 let age = i.saturating_sub(bo.bo_idx);
+                if age == 1 && c.close < c.open && c.close <= prev.close {
+                    bo.follow_through = true;
+                }
                 let ema_invalid =
                     config.ema_filter && ema_now.is_some_and(|ev| c.close > ev + 0.75 * atr);
                 if age > MAX_BO_AGE_BARS || c.close > bo.level + 0.55 * atr || ema_invalid {
-                    active_bear_bo = None;
+                    // 假突破或深度反弹失效
                 } else {
                     bo.bo_extreme = bo.bo_extreme.min(c.low);
                     bo.pb_extreme = bo.pb_extreme.max(c.high);
@@ -1316,6 +2004,25 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                         && ((c.close < c.open && (c.high - c.close) / range >= 0.50)
                             || (c.low < prev.low && is_bear_signal_quality(c)));
                     if resumed {
+                        let ft_note = if bo.follow_through {
+                            "跌破后伴随有效跟随阴线（FT），"
+                        } else {
+                            ""
+                        };
+                        let bp_reason = Arc::new(SignalReason {
+                            title: "PA · 跌破回抽确认做空 (BO PB)".into(),
+                            context: mctx.summary(false),
+                            setup: format!(
+                                "价格强势向下跌破前波段低点 {}，{ft_note}随后温和回抽测试破位水平/EMA20 受阻并收阴恢复，顶底转换成立。",
+                                format_price(bo.level)
+                            ),
+                            signal_bar: describe_signal_bar(c, false, atr),
+                            management: format!(
+                                "止损锚定回抽高点/破位水平 {} 上方，目标按等距测算或前方支撑位推导。",
+                                format_price(bo.pb_extreme.max(bo.level))
+                            ),
+                            glossary_id: Some("bo_pb"),
+                        });
                         raw_breakouts.push(BreakoutPullback {
                             kind: BreakoutKind::Bear,
                             level: bo.level,
@@ -1325,29 +2032,34 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                             bp_time: Some(c.open_time),
                             bp_anchor: Some(c.high),
                             end_time: c.open_time,
+                            bo_reason: bo.bo_reason,
+                            bp_reason: Some(Arc::clone(&bp_reason)),
                         });
-                        let entry = c.close;
-                        let stop =
-                            (bo.pb_extreme.max(bo.level) + 0.15 * atr).max(entry + 0.25 * atr);
-                        try_update_candidate(
-                            &mut latest_candidate,
-                            i,
-                            c,
-                            "BP",
-                            false,
-                            entry,
-                            stop,
-                            bo.pb_extreme,
-                            Some(bo.bo_extreme),
-                            Some(bo.level),
-                            false,
-                            true,
-                            2,
-                            atr,
-                            sens,
-                            &recent_swing_lows,
-                        );
-                        active_bear_bo = None;
+                        if !in_barbwire {
+                            let entry = c.close;
+                            let stop =
+                                (bo.pb_extreme.max(bo.level) + 0.15 * atr).max(entry + 0.25 * atr);
+                            try_update_candidate(
+                                &mut latest_candidate,
+                                i,
+                                c,
+                                "BP",
+                                false,
+                                entry,
+                                stop,
+                                bo.pb_extreme,
+                                Some(bo.bo_extreme),
+                                Some(bo.level),
+                                false,
+                                true,
+                                false,
+                                if bo.follow_through { 3 } else { 2 },
+                                atr,
+                                sens,
+                                &recent_swing_lows,
+                                bp_reason,
+                            );
+                        }
                     } else {
                         active_bear_bo = Some(bo);
                     }
@@ -1369,6 +2081,20 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                     && is_strong_bull_breakout(c, prev, atr, sens)
                 {
                     sh.consumed = true;
+                    let bo_reason = Arc::new(SignalReason {
+                        title: "PA · 看涨强突破 (Bull BO)".into(),
+                        context: mctx.summary(true),
+                        setup: format!(
+                            "强趋势阳线实体有效收于前波段高点 {} 上方，确立多头突破动能；重点观察下一根跟随 K 线（FT）及后续浅幅回踩（BP）。",
+                            format_price(sh.price)
+                        ),
+                        signal_bar: describe_signal_bar(c, true, atr),
+                        management: format!(
+                            "若未追单可耐心等待回踩 {} 附近形成突破回调（BP）低风险上车。",
+                            format_price(sh.price)
+                        ),
+                        glossary_id: Some("breakout"),
+                    });
                     active_bull_bo = Some(ActiveBreakout {
                         kind: BreakoutKind::Bull,
                         level: sh.price,
@@ -1379,6 +2105,8 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                         bo_extreme: c.high,
                         pb_extreme: c.low,
                         touched: false,
+                        follow_through: false,
+                        bo_reason,
                     });
                 }
             }
@@ -1398,6 +2126,20 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                     && is_strong_bear_breakout(c, prev, atr, sens)
                 {
                     sl.consumed = true;
+                    let bo_reason = Arc::new(SignalReason {
+                        title: "PA · 看跌强突破 (Bear BO)".into(),
+                        context: mctx.summary(false),
+                        setup: format!(
+                            "强趋势阴线实体有效跌破前波段低点 {}，确立空头突破动能；观察跟随阴线（FT）及回抽破位水平（BP）的做空确认。",
+                            format_price(sl.price)
+                        ),
+                        signal_bar: describe_signal_bar(c, false, atr),
+                        management: format!(
+                            "可等待温和回抽 {} 附近受阻形成 BP 后顺势跟进。",
+                            format_price(sl.price)
+                        ),
+                        glossary_id: Some("breakout"),
+                    });
                     active_bear_bo = Some(ActiveBreakout {
                         kind: BreakoutKind::Bear,
                         level: sl.price,
@@ -1408,6 +2150,8 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                         bo_extreme: c.low,
                         pb_extreme: c.high,
                         touched: false,
+                        follow_through: false,
+                        bo_reason,
                     });
                 }
             }
@@ -1426,30 +2170,37 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                     ev,
                     atr,
                     sens,
+                    mctx,
                     &mut bull_gap_streak,
                     &mut pending_bull_gb,
                 ) {
+                    let sig_reason = Arc::clone(&sig.reason);
+                    let prior_ext = sig.prior_extreme;
                     raw_gap_bars.push((i, sig));
-                    let entry = c.close;
-                    let stop = (pb_extreme - 0.15 * atr).min(entry - 0.25 * atr);
-                    try_update_candidate(
-                        &mut latest_candidate,
-                        i,
-                        c,
-                        "20GB",
-                        true,
-                        entry,
-                        stop,
-                        pb_extreme,
-                        Some(sig.prior_extreme),
-                        None,
-                        true,
-                        false,
-                        2,
-                        atr,
-                        sens,
-                        &recent_swing_highs,
-                    );
+                    if !in_barbwire {
+                        let entry = c.close;
+                        let stop = (pb_extreme - 0.15 * atr).min(entry - 0.25 * atr);
+                        try_update_candidate(
+                            &mut latest_candidate,
+                            i,
+                            c,
+                            "20GB",
+                            true,
+                            entry,
+                            stop,
+                            pb_extreme,
+                            Some(prior_ext),
+                            None,
+                            true,
+                            false,
+                            false,
+                            2,
+                            atr,
+                            sens,
+                            &recent_swing_highs,
+                            sig_reason,
+                        );
+                    }
                 }
                 if let Some((sig, pb_extreme)) = step_gap_bar_side(
                     false,
@@ -1459,30 +2210,535 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                     ev,
                     atr,
                     sens,
+                    mctx,
                     &mut bear_gap_streak,
                     &mut pending_bear_gb,
                 ) {
+                    let sig_reason = Arc::clone(&sig.reason);
+                    let prior_ext = sig.prior_extreme;
                     raw_gap_bars.push((i, sig));
-                    let entry = c.close;
-                    let stop = (pb_extreme + 0.15 * atr).max(entry + 0.25 * atr);
+                    if !in_barbwire {
+                        let entry = c.close;
+                        let stop = (pb_extreme + 0.15 * atr).max(entry + 0.25 * atr);
+                        try_update_candidate(
+                            &mut latest_candidate,
+                            i,
+                            c,
+                            "20GB",
+                            false,
+                            entry,
+                            stop,
+                            pb_extreme,
+                            Some(prior_ext),
+                            None,
+                            true,
+                            false,
+                            false,
+                            2,
+                            atr,
+                            sens,
+                            &recent_swing_lows,
+                            sig_reason,
+                        );
+                    }
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 5. 阿布经典反转形态：MTR / 双顶双底（DB·DT）/ 楔形三推（W3）/ 假突破（FBO）
+        // ------------------------------------------------------------------
+        if config.show_reversals && !in_barbwire {
+            // 5a. 追踪 MTR 第一步：强势破线/穿越 EMA20 后建立反转观察窗口
+            if let Some(ev) = ema_now {
+                if let Some(sl) = swing_low_pts.last().copied() {
+                    let sl_below_ema =
+                        ema_at(&ema, sl.idx).is_some_and(|e| sl.price < e - 0.15 * atr);
+                    let broke_up = i > sl.idx + 1
+                        && i.saturating_sub(sl.idx) <= 22
+                        && sl_below_ema
+                        && c.close > ev + 0.28 * atr
+                        && c.close > c.open;
+                    if broke_up && bull_mtr_watch.is_none_or(|w| w.extreme_idx != sl.idx) {
+                        bull_mtr_watch = Some(MtrWatch {
+                            extreme_idx: sl.idx,
+                            extreme_price: sl.price,
+                            break_idx: i,
+                            break_extreme: c.high,
+                        });
+                    }
+                }
+                if let Some(sh) = swing_high_pts.last().copied() {
+                    let sh_above_ema =
+                        ema_at(&ema, sh.idx).is_some_and(|e| sh.price > e + 0.15 * atr);
+                    let broke_down = i > sh.idx + 1
+                        && i.saturating_sub(sh.idx) <= 22
+                        && sh_above_ema
+                        && c.close < ev - 0.28 * atr
+                        && c.close < c.open;
+                    if broke_down && bear_mtr_watch.is_none_or(|w| w.extreme_idx != sh.idx) {
+                        bear_mtr_watch = Some(MtrWatch {
+                            extreme_idx: sh.idx,
+                            extreme_price: sh.price,
+                            break_idx: i,
+                            break_extreme: c.low,
+                        });
+                    }
+                }
+            }
+
+            // 5b. 推进多头 MTR / 双底（DB）二次测试确认
+            let mut emitted_bull_rev = false;
+            if let Some(mut w) = bull_mtr_watch.take() {
+                w.break_extreme = w.break_extreme.max(c.high);
+                let age = i.saturating_sub(w.break_idx);
+                if age > 28 || c.close < w.extreme_price - 0.55 * atr {
+                    // 超时或深度破新低，反转结构失效
+                } else if age >= 2
+                    && c.low <= w.extreme_price + 1.25 * atr
+                    && c.low >= w.extreme_price - 0.35 * atr
+                    && c.low < w.break_extreme - 0.65 * atr
+                    && is_plan_signal_bar_ok(c, true, atr, sens)
+                {
+                    let is_db = (c.low - w.extreme_price).abs() <= 0.35 * atr;
+                    let kind = if is_db {
+                        ReversalKind::DoubleExtreme
+                    } else {
+                        ReversalKind::Mtr
+                    };
+                    let title = if is_db {
+                        "PA · 双底反转做多 (DB MTR)"
+                    } else {
+                        "PA · 更高低点主要趋势反转做多 (HL MTR)"
+                    };
+                    let setup = if is_db {
+                        format!(
+                            "先向上强破下跌压制并站上 EMA20（冲高至 {}），随后二次回踩前低 {} 附近遭买盘拒绝形成双底，符合阿布三步 MTR 反转结构。",
+                            format_price(w.break_extreme),
+                            format_price(w.extreme_price)
+                        )
+                    } else {
+                        format!(
+                            "先强力向上突破下跌趋势线/EMA20（高点 {}），随后空头回测前低 {} 失败并抬高低点至 {}（HL MTR），趋势反转概率显著提升。",
+                            format_price(w.break_extreme),
+                            format_price(w.extreme_price),
+                            format_price(c.low)
+                        )
+                    };
+                    let stop = (c.low.min(w.extreme_price) - 0.15 * atr).min(c.close - 0.25 * atr);
+                    let reason = Arc::new(SignalReason {
+                        title: title.into(),
+                        context: mctx.summary(true),
+                        setup,
+                        signal_bar: describe_signal_bar(c, true, atr),
+                        management: format!(
+                            "反转交易胜率约 40%，止损锚定前低结构 {} 下方，按阿布交易者方程要求目标盈亏比 ≥ 1.8R。",
+                            format_price(stop)
+                        ),
+                        glossary_id: Some(kind.glossary_id()),
+                    });
+                    raw_reversals.push(ReversalSignal {
+                        kind,
+                        is_long: true,
+                        open_time: c.open_time,
+                        anchor_price: c.low,
+                        ref_level: w.extreme_price,
+                        reason: Arc::clone(&reason),
+                    });
                     try_update_candidate(
                         &mut latest_candidate,
                         i,
                         c,
-                        "20GB",
-                        false,
-                        entry,
-                        stop,
-                        pb_extreme,
-                        Some(sig.prior_extreme),
-                        None,
+                        kind.plan_label(true),
                         true,
+                        c.close,
+                        stop,
+                        c.low.min(w.extreme_price),
+                        Some(w.break_extreme),
+                        None,
                         false,
+                        false,
+                        true,
+                        2,
+                        atr,
+                        sens,
+                        &recent_swing_highs,
+                        reason,
+                    );
+                    emitted_bull_rev = true;
+                } else {
+                    bull_mtr_watch = Some(w);
+                }
+            }
+
+            // 5c. 推进空头 MTR / 双顶（DT）二次测试确认
+            let mut emitted_bear_rev = false;
+            if let Some(mut w) = bear_mtr_watch.take() {
+                w.break_extreme = w.break_extreme.min(c.low);
+                let age = i.saturating_sub(w.break_idx);
+                if age > 28 || c.close > w.extreme_price + 0.55 * atr {
+                    // 超时或强势创新高，反转失效
+                } else if age >= 2
+                    && c.high >= w.extreme_price - 1.25 * atr
+                    && c.high <= w.extreme_price + 0.35 * atr
+                    && c.high > w.break_extreme + 0.65 * atr
+                    && is_plan_signal_bar_ok(c, false, atr, sens)
+                {
+                    let is_dt = (c.high - w.extreme_price).abs() <= 0.35 * atr;
+                    let kind = if is_dt {
+                        ReversalKind::DoubleExtreme
+                    } else {
+                        ReversalKind::Mtr
+                    };
+                    let title = if is_dt {
+                        "PA · 双顶反转做空 (DT MTR)"
+                    } else {
+                        "PA · 更低高点主要趋势反转做空 (LH MTR)"
+                    };
+                    let setup = if is_dt {
+                        format!(
+                            "先向下强破上升支撑并跌破 EMA20（探底至 {}），随后二次反抽前高 {} 附近遭卖盘拒绝形成双顶，符合阿布三步 MTR 反转结构。",
+                            format_price(w.break_extreme),
+                            format_price(w.extreme_price)
+                        )
+                    } else {
+                        format!(
+                            "先强力向下突破上升趋势线/EMA20（低点 {}），随后多头反抽前高 {} 失败并形成更低高点 {}（LH MTR），空头反转确立。",
+                            format_price(w.break_extreme),
+                            format_price(w.extreme_price),
+                            format_price(c.high)
+                        )
+                    };
+                    let stop = (c.high.max(w.extreme_price) + 0.15 * atr).max(c.close + 0.25 * atr);
+                    let reason = Arc::new(SignalReason {
+                        title: title.into(),
+                        context: mctx.summary(false),
+                        setup,
+                        signal_bar: describe_signal_bar(c, false, atr),
+                        management: format!(
+                            "反转交易胜率约 40%，止损锚定前高结构 {} 上方，按阿布交易者方程要求目标盈亏比 ≥ 1.8R。",
+                            format_price(stop)
+                        ),
+                        glossary_id: Some(kind.glossary_id()),
+                    });
+                    raw_reversals.push(ReversalSignal {
+                        kind,
+                        is_long: false,
+                        open_time: c.open_time,
+                        anchor_price: c.high,
+                        ref_level: w.extreme_price,
+                        reason: Arc::clone(&reason),
+                    });
+                    try_update_candidate(
+                        &mut latest_candidate,
+                        i,
+                        c,
+                        kind.plan_label(false),
+                        false,
+                        c.close,
+                        stop,
+                        c.high.max(w.extreme_price),
+                        Some(w.break_extreme),
+                        None,
+                        false,
+                        false,
+                        true,
                         2,
                         atr,
                         sens,
                         &recent_swing_lows,
+                        reason,
                     );
+                    emitted_bear_rev = true;
+                } else {
+                    bear_mtr_watch = Some(w);
+                }
+            }
+
+            // 5d. 三推楔形反转（Wedge Top / Wedge Bottom）
+            if !emitted_bear_rev && swing_high_pts.len() >= 3 {
+                let n = swing_high_pts.len();
+                let (h1, h2, h3) = (
+                    swing_high_pts[n - 3],
+                    swing_high_pts[n - 2],
+                    swing_high_pts[n - 1],
+                );
+                let d12 = h2.idx.saturating_sub(h1.idx);
+                let d23 = h3.idx.saturating_sub(h2.idx);
+                let fresh = i >= h3.idx + SWING_RIGHT && i <= h3.idx + SWING_RIGHT + 3;
+                let push_slowing = (h3.price - h2.price) <= (h2.price - h1.price) * 1.15;
+                if h3.idx != last_wedge_top_idx
+                    && fresh
+                    && (3..=28).contains(&d12)
+                    && (3..=28).contains(&d23)
+                    && h1.price < h2.price
+                    && h2.price < h3.price
+                    && (push_slowing || mctx.ema_dist_atr >= 1.5)
+                    && c.high >= h3.price - 0.75 * atr
+                    && is_plan_signal_bar_ok(c, false, atr, sens)
+                {
+                    last_wedge_top_idx = h3.idx;
+                    let stop = (h3.price.max(c.high) + 0.15 * atr).max(c.close + 0.25 * atr);
+                    let reason = Arc::new(SignalReason {
+                        title: "PA · 楔形顶三推看跌反转 (Wedge Top)".into(),
+                        context: mctx.summary(false),
+                        setup: format!(
+                            "连续走出三推抬高波峰（{} → {} → {}），第三推上攻斜率趋缓/乖离扩大呈现买盘耗尽，预期至少触发两段式十根调整（TBTL）并回测楔形起点。",
+                            format_price(h1.price),
+                            format_price(h2.price),
+                            format_price(h3.price)
+                        ),
+                        signal_bar: describe_signal_bar(c, false, atr),
+                        management: format!(
+                            "止损置于第三推极值 {} 上方，目标优先指向楔形起点/前支撑且要求盈亏比 ≥ 1.8R。",
+                            format_price(stop)
+                        ),
+                        glossary_id: Some("wedge"),
+                    });
+                    raw_reversals.push(ReversalSignal {
+                        kind: ReversalKind::Wedge,
+                        is_long: false,
+                        open_time: c.open_time,
+                        anchor_price: c.high,
+                        ref_level: h3.price,
+                        reason: Arc::clone(&reason),
+                    });
+                    try_update_candidate(
+                        &mut latest_candidate,
+                        i,
+                        c,
+                        "W3",
+                        false,
+                        c.close,
+                        stop,
+                        h3.price.max(c.high),
+                        Some(h1.price),
+                        None,
+                        false,
+                        false,
+                        true,
+                        2,
+                        atr,
+                        sens,
+                        &recent_swing_lows,
+                        reason,
+                    );
+                    emitted_bear_rev = true;
+                }
+            }
+
+            if !emitted_bull_rev && swing_low_pts.len() >= 3 {
+                let n = swing_low_pts.len();
+                let (l1, l2, l3) = (
+                    swing_low_pts[n - 3],
+                    swing_low_pts[n - 2],
+                    swing_low_pts[n - 1],
+                );
+                let d12 = l2.idx.saturating_sub(l1.idx);
+                let d23 = l3.idx.saturating_sub(l2.idx);
+                let fresh = i >= l3.idx + SWING_RIGHT && i <= l3.idx + SWING_RIGHT + 3;
+                let push_slowing = (l2.price - l3.price) <= (l1.price - l2.price) * 1.15;
+                if l3.idx != last_wedge_bot_idx
+                    && fresh
+                    && (3..=28).contains(&d12)
+                    && (3..=28).contains(&d23)
+                    && l1.price > l2.price
+                    && l2.price > l3.price
+                    && (push_slowing || mctx.ema_dist_atr <= -1.5)
+                    && c.low <= l3.price + 0.75 * atr
+                    && is_plan_signal_bar_ok(c, true, atr, sens)
+                {
+                    last_wedge_bot_idx = l3.idx;
+                    let stop = (l3.price.min(c.low) - 0.15 * atr).min(c.close - 0.25 * atr);
+                    let reason = Arc::new(SignalReason {
+                        title: "PA · 楔形底三推看涨反转 (Wedge Bottom)".into(),
+                        context: mctx.summary(true),
+                        setup: format!(
+                            "连续走出三推下探波谷（{} → {} → {}），第三推下行动能趋缓/超跌远离 EMA20，空头耗尽后收强看涨反转 K 线，预期两段式十根反弹（TBTL）。",
+                            format_price(l1.price),
+                            format_price(l2.price),
+                            format_price(l3.price)
+                        ),
+                        signal_bar: describe_signal_bar(c, true, atr),
+                        management: format!(
+                            "止损置于第三推极值 {} 下方，目标指向楔形起点/前阻力且要求盈亏比 ≥ 1.8R。",
+                            format_price(stop)
+                        ),
+                        glossary_id: Some("wedge"),
+                    });
+                    raw_reversals.push(ReversalSignal {
+                        kind: ReversalKind::Wedge,
+                        is_long: true,
+                        open_time: c.open_time,
+                        anchor_price: c.low,
+                        ref_level: l3.price,
+                        reason: Arc::clone(&reason),
+                    });
+                    try_update_candidate(
+                        &mut latest_candidate,
+                        i,
+                        c,
+                        "W3",
+                        true,
+                        c.close,
+                        stop,
+                        l3.price.min(c.low),
+                        Some(l1.price),
+                        None,
+                        false,
+                        false,
+                        true,
+                        2,
+                        atr,
+                        sens,
+                        &recent_swing_highs,
+                        reason,
+                    );
+                    emitted_bull_rev = true;
+                }
+            }
+
+            // 5e. 假突破反转（FBO — 阿布 80% 区间突破失败惯性原则，避开强紧通道逆势）
+            if matches!(
+                mctx.cycle,
+                MarketCycle::TradingRange | MarketCycle::BroadChannel
+            ) {
+                let range = (c.high - c.low).max(1e-12);
+                if !emitted_bear_rev {
+                    if let Some(sh) = last_swing_high {
+                        let age = i.saturating_sub(sh.idx);
+                        let single_fbo = c.high > sh.price + 0.08 * atr
+                            && (c.high - sh.price) <= 1.45 * atr
+                            && c.close < sh.price - 0.05 * atr
+                            && (c.high - c.close) / range >= 0.60;
+                        let two_bar_fbo = prev.high > sh.price + 0.08 * atr
+                            && prev.close > sh.price
+                            && c.close < sh.price - 0.08 * atr
+                            && c.close < c.open;
+                        if sh.idx != last_fbo_high_idx
+                            && (4..=60).contains(&age)
+                            && (single_fbo || two_bar_fbo)
+                            && is_plan_signal_bar_ok(c, false, atr, sens)
+                        {
+                            last_fbo_high_idx = sh.idx;
+                            let ext_hi = if two_bar_fbo {
+                                prev.high.max(c.high)
+                            } else {
+                                c.high
+                            };
+                            let stop = (ext_hi + 0.15 * atr).max(c.close + 0.25 * atr);
+                            let reason = Arc::new(SignalReason {
+                                title: "PA · 向上假突破反转做空 (FBO)".into(),
+                                context: mctx.summary(false),
+                                setup: format!(
+                                    "遵循阿布 80% 惯性法则：价格刺破前高 {} 后缺乏多头跟随并迅速收回阻力下方，形成多头陷阱（Bull Trap），追高止损盘转为下行动能。",
+                                    format_price(sh.price)
+                                ),
+                                signal_bar: describe_signal_bar(c, false, atr),
+                                management: format!(
+                                    "止损设于假突破极值 {} 上方，目标看回区间中轴/对侧支撑（盈亏比 ≥ 1.8R）。",
+                                    format_price(stop)
+                                ),
+                                glossary_id: Some("failed_breakout"),
+                            });
+                            raw_reversals.push(ReversalSignal {
+                                kind: ReversalKind::FailedBreakout,
+                                is_long: false,
+                                open_time: c.open_time,
+                                anchor_price: c.high,
+                                ref_level: sh.price,
+                                reason: Arc::clone(&reason),
+                            });
+                            try_update_candidate(
+                                &mut latest_candidate,
+                                i,
+                                c,
+                                "FBO",
+                                false,
+                                c.close,
+                                stop,
+                                ext_hi,
+                                last_swing_low.map(|l| l.price),
+                                None,
+                                false,
+                                false,
+                                true,
+                                2,
+                                atr,
+                                sens,
+                                &recent_swing_lows,
+                                reason,
+                            );
+                        }
+                    }
+                }
+                if !emitted_bull_rev {
+                    if let Some(sl) = last_swing_low {
+                        let age = i.saturating_sub(sl.idx);
+                        let single_fbo = c.low < sl.price - 0.08 * atr
+                            && (sl.price - c.low) <= 1.45 * atr
+                            && c.close > sl.price + 0.05 * atr
+                            && (c.close - c.low) / range >= 0.60;
+                        let two_bar_fbo = prev.low < sl.price - 0.08 * atr
+                            && prev.close < sl.price
+                            && c.close > sl.price + 0.08 * atr
+                            && c.close > c.open;
+                        if sl.idx != last_fbo_low_idx
+                            && (4..=60).contains(&age)
+                            && (single_fbo || two_bar_fbo)
+                            && is_plan_signal_bar_ok(c, true, atr, sens)
+                        {
+                            last_fbo_low_idx = sl.idx;
+                            let ext_lo = if two_bar_fbo {
+                                prev.low.min(c.low)
+                            } else {
+                                c.low
+                            };
+                            let stop = (ext_lo - 0.15 * atr).min(c.close - 0.25 * atr);
+                            let reason = Arc::new(SignalReason {
+                                title: "PA · 向下假突破反转做多 (FBO)".into(),
+                                context: mctx.summary(true),
+                                setup: format!(
+                                    "遵循阿布 80% 惯性法则：价格刺破前低 {} 后缺乏空头跟随并迅速拉回支撑上方，形成空头陷阱（Bear Trap），诱空回补推动反抽。",
+                                    format_price(sl.price)
+                                ),
+                                signal_bar: describe_signal_bar(c, true, atr),
+                                management: format!(
+                                    "止损设于假突破极值 {} 下方，目标看回区间中轴/对侧阻力（盈亏比 ≥ 1.8R）。",
+                                    format_price(stop)
+                                ),
+                                glossary_id: Some("failed_breakout"),
+                            });
+                            raw_reversals.push(ReversalSignal {
+                                kind: ReversalKind::FailedBreakout,
+                                is_long: true,
+                                open_time: c.open_time,
+                                anchor_price: c.low,
+                                ref_level: sl.price,
+                                reason: Arc::clone(&reason),
+                            });
+                            try_update_candidate(
+                                &mut latest_candidate,
+                                i,
+                                c,
+                                "FBO",
+                                true,
+                                c.close,
+                                stop,
+                                ext_lo,
+                                last_swing_high.map(|h| h.price),
+                                None,
+                                false,
+                                false,
+                                true,
+                                2,
+                                atr,
+                                sens,
+                                &recent_swing_highs,
+                                reason,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1500,6 +2756,8 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                 bp_time: None,
                 bp_anchor: None,
                 end_time: last_time,
+                bo_reason: bo.bo_reason,
+                bp_reason: None,
             });
         }
     }
@@ -1531,11 +2789,30 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
         }
 
         let last_bar = candles[last_idx];
+        let last_atr = atr_series[last_idx].max(1e-9);
+        let last_ctx = detect_market_context(candles, &ema, last_atr, last_idx);
         for (is_bull, pending, streak) in [
             (true, pending_bull_gb, &bull_gap_streak),
             (false, pending_bear_gb, &bear_gap_streak),
         ] {
+            let dir_txt = if is_bull { "多头" } else { "空头" };
+            let ext_txt = if is_bull { "前高" } else { "前低" };
             if let Some(p) = pending {
+                let reason = Arc::new(SignalReason {
+                    title: format!("PA · 20GB 回踩观察中 ({dir_txt}·{}根)", p.streak_bars),
+                    context: last_ctx.summary(is_bull),
+                    setup: format!(
+                        "连续 {} 根脱离 EMA20 后已首次触碰均线，正等待一根顺势收强确认 K 线触发正式 20GB 信号。",
+                        p.streak_bars
+                    ),
+                    signal_bar: describe_signal_bar(last_bar, is_bull, last_atr),
+                    management: format!(
+                        "确认后第一目标优先看回测{} {}；若大幅跌破/站破 EMA20 则放弃。",
+                        ext_txt,
+                        format_price(p.prior_extreme)
+                    ),
+                    glossary_id: Some("gap_bar_20"),
+                });
                 final_gap_bars.push(GapBarSignal {
                     is_bull,
                     streak_bars: p.streak_bars,
@@ -1545,8 +2822,24 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                     anchor_price: p.touch_anchor,
                     end_time: last_time,
                     status: GapBarStatus::Touching,
+                    reason,
                 });
             } else if streak.streak >= GAP_BAR_MIN_STREAK {
+                let reason = Arc::new(SignalReason {
+                    title: format!("PA · 20GB 强趋势蓄势中 ({dir_txt}·{}根)", streak.streak),
+                    context: last_ctx.summary(is_bull),
+                    setup: format!(
+                        "价格已连续 {} 根 K 线悬浮在 EMA20 同侧未触碰均线，趋势动能极强；切忌逆势摸顶/抄底，耐心等待首次回踩 EMA20。",
+                        streak.streak
+                    ),
+                    signal_bar: describe_signal_bar(last_bar, is_bull, last_atr),
+                    management: format!(
+                        "待首次温和回踩 EMA20 并企稳后顺势介入，目标优先测试{} {}。",
+                        ext_txt,
+                        format_price(streak.extreme)
+                    ),
+                    glossary_id: Some("gap_bar_20"),
+                });
                 final_gap_bars.push(GapBarSignal {
                     is_bull,
                     streak_bars: streak.streak,
@@ -1556,6 +2849,7 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                     anchor_price: if is_bull { last_bar.low } else { last_bar.high },
                     end_time: last_time,
                     status: GapBarStatus::Brewing,
+                    reason,
                 });
             }
         }
@@ -1573,6 +2867,11 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
     if raw_breakouts.len() > max_bo {
         let drop_n = raw_breakouts.len() - max_bo;
         raw_breakouts.drain(..drop_n);
+    }
+
+    if raw_reversals.len() > MAX_REVERSAL_SIGNALS {
+        let drop_n = raw_reversals.len() - MAX_REVERSAL_SIGNALS;
+        raw_reversals.drain(..drop_n);
     }
 
     // 评估最新优质信号的动态结构交易计划（自动计算目标位与盈亏比）
@@ -1613,6 +2912,7 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                     }
                 };
                 if keep {
+                    let plan_reason = enrich_plan_reason(&cand, target, rr_ratio, target_reason);
                     analysis.latest_plan = Some(SignalTradePlan {
                         source: SignalPlanSource::Pa,
                         strategy_badge: pa_strategy_badge(cand.label),
@@ -1627,6 +2927,7 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
                         rr_ratio,
                         quality: cand.quality,
                         status,
+                        reason: plan_reason,
                     });
                 }
             }
@@ -1636,6 +2937,7 @@ pub fn detect_price_action(candles: &[Candle], config: &PriceActionConfig) -> Pr
     analysis.bar_counts = raw_counts;
     analysis.breakouts = raw_breakouts;
     analysis.gap_bars = final_gap_bars;
+    analysis.reversals = raw_reversals;
     analysis
 }
 
@@ -1651,7 +2953,7 @@ pub(crate) fn draw_signal_pill(
     emphasized: bool,
     is_dark: bool,
     plot_rect: Rect,
-) {
+) -> Option<Rect> {
     let font = FontId::proportional(if emphasized { 10.0 } else { 9.5 });
     let galley = painter.layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
     let pad_x = if emphasized { 5.0 } else { 3.5 };
@@ -1667,7 +2969,7 @@ pub(crate) fn draw_signal_pill(
     };
 
     if cy + pill_h * 0.5 < plot_rect.top() || cy - pill_h * 0.5 > plot_rect.bottom() {
-        return;
+        return None;
     }
 
     let min_cx = plot_rect.left() + pill_w * 0.5 + 3.0;
@@ -1741,6 +3043,7 @@ pub(crate) fn draw_signal_pill(
             text_col,
         );
     }
+    Some(rect)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1753,7 +3056,11 @@ pub fn draw_price_action(
     config: &PriceActionConfig,
     cache: &mut PriceActionCache,
     selected_plan: Option<SignalPlanKey>,
+    reason_open_for_plan: bool,
+    pointer_pos: Option<Pos2>,
+    touch_ui: bool,
     occupied: &mut HashMap<(i64, bool), usize>,
+    signal_hits: &mut Vec<ChartSignalHit>,
     palette: &ThemePalette,
 ) {
     if !config.enabled || candles.len() < 10 {
@@ -1764,6 +3071,7 @@ pub fn draw_price_action(
     if analysis.bar_counts.is_empty()
         && analysis.breakouts.is_empty()
         && analysis.gap_bars.is_empty()
+        && analysis.reversals.is_empty()
         && analysis.latest_plan.is_none()
     {
         return;
@@ -1779,6 +3087,10 @@ pub fn draw_price_action(
     if config.show_trade_plan {
         if let Some(plan) = &analysis.latest_plan {
             let is_selected = selected_plan == Some(plan.key());
+            let info_hovered = is_selected
+                && pointer_pos.is_some_and(|p| {
+                    plan.hit_test_info_btn(p, plot_rect, transform, interval_ms, touch_ui)
+                });
             draw_signal_trade_plan(
                 painter,
                 plot_rect,
@@ -1786,6 +3098,9 @@ pub fn draw_price_action(
                 interval_ms,
                 plan,
                 is_selected,
+                is_selected && reason_open_for_plan,
+                info_hovered,
+                touch_ui,
                 is_dark,
                 palette,
             );
@@ -1884,7 +3199,7 @@ pub fn draw_price_action(
             }
             let x = transform.time_to_x(sig.signal_time as f64);
             let y = transform.price_to_y(sig.anchor_price);
-            match sig.status {
+            let pill_rect = match sig.status {
                 GapBarStatus::Confirmed => {
                     let slot = next_slot(sig.signal_time, below);
                     let label = if candle_px >= 5.0 {
@@ -1894,7 +3209,7 @@ pub fn draw_price_action(
                     };
                     draw_signal_pill(
                         painter, x, y, below, slot, &label, base, true, is_dark, plot_rect,
-                    );
+                    )
                 }
                 GapBarStatus::Touching if !hide_minor_labels => {
                     let slot = next_slot(sig.signal_time, below);
@@ -1909,16 +3224,25 @@ pub fn draw_price_action(
                         false,
                         is_dark,
                         plot_rect,
-                    );
+                    )
                 }
                 GapBarStatus::Brewing if !hide_minor_labels => {
                     let slot = next_slot(sig.signal_time, below);
                     let label = format!("20GB蓄势·{}", sig.streak_bars);
                     draw_signal_pill(
                         painter, x, y, below, slot, &label, base, false, is_dark, plot_rect,
-                    );
+                    )
                 }
-                _ => {}
+                _ => None,
+            };
+            if let Some(rect) = pill_rect {
+                signal_hits.push(ChartSignalHit {
+                    rect,
+                    is_long: sig.is_bull,
+                    badge: "PA · 20GB",
+                    signal_time: sig.signal_time,
+                    reason: Arc::clone(&sig.reason),
+                });
             }
         }
     }
@@ -1985,9 +3309,17 @@ pub fn draw_price_action(
                 let y = transform.price_to_y(bo.bo_anchor);
                 let below = bo.kind == BreakoutKind::Bear;
                 let slot = next_slot(bo.bo_time, below);
-                draw_signal_pill(
+                if let Some(rect) = draw_signal_pill(
                     painter, x, y, below, slot, "BO", base, false, is_dark, plot_rect,
-                );
+                ) {
+                    signal_hits.push(ChartSignalHit {
+                        rect,
+                        is_long: bo.kind == BreakoutKind::Bull,
+                        badge: "PA · BO",
+                        signal_time: bo.bo_time,
+                        reason: Arc::clone(&bo.bo_reason),
+                    });
+                }
             }
 
             // 回踩确认突出 BP 胶囊
@@ -1997,15 +3329,25 @@ pub fn draw_price_action(
                     let y = transform.price_to_y(bp_p);
                     let below = bo.kind == BreakoutKind::Bull;
                     let slot = next_slot(bp_t, below);
-                    draw_signal_pill(
+                    if let Some(rect) = draw_signal_pill(
                         painter, x, y, below, slot, "BP", base, true, is_dark, plot_rect,
-                    );
+                    ) {
+                        if let Some(ref reason) = bo.bp_reason {
+                            signal_hits.push(ChartSignalHit {
+                                rect,
+                                is_long: bo.kind == BreakoutKind::Bull,
+                                badge: "PA · BP",
+                                signal_time: bp_t,
+                                reason: Arc::clone(reason),
+                            });
+                        }
+                    }
                 }
             }
         }
     }
 
-    // 3. 绘制 H1 / H2 & L1 / L2
+    // 3. 绘制 H1 / H2 / H3 & L1 / L2 / L3
     for sig in &analysis.bar_counts {
         if hide_minor_labels && !sig.kind.is_major() {
             continue;
@@ -2027,7 +3369,7 @@ pub fn draw_price_action(
         } else {
             sig.kind.label()
         };
-        draw_signal_pill(
+        if let Some(rect) = draw_signal_pill(
             painter,
             x,
             y,
@@ -2038,7 +3380,45 @@ pub fn draw_price_action(
             sig.kind.is_major(),
             is_dark,
             plot_rect,
-        );
+        ) {
+            signal_hits.push(ChartSignalHit {
+                rect,
+                is_long: below,
+                badge: pa_strategy_badge(label),
+                signal_time: sig.open_time,
+                reason: Arc::clone(&sig.reason),
+            });
+        }
+    }
+
+    // 4. 绘制阿布经典反转信号（MTR / DB / DT / W3 楔形 / FBO 假突破）
+    if config.show_reversals {
+        for sig in &analysis.reversals {
+            if (sig.open_time as f64) < t_min || (sig.open_time as f64) > t_max {
+                continue;
+            }
+            let x = transform.time_to_x(sig.open_time as f64);
+            let y = transform.price_to_y(sig.anchor_price);
+            let below = sig.is_long;
+            let base = if sig.is_long {
+                palette.bull
+            } else {
+                palette.bear
+            };
+            let slot = next_slot(sig.open_time, below);
+            let label = sig.kind.label(sig.is_long);
+            if let Some(rect) = draw_signal_pill(
+                painter, x, y, below, slot, label, base, true, is_dark, plot_rect,
+            ) {
+                signal_hits.push(ChartSignalHit {
+                    rect,
+                    is_long: sig.is_long,
+                    badge: pa_strategy_badge(label),
+                    signal_time: sig.open_time,
+                    reason: Arc::clone(&sig.reason),
+                });
+            }
+        }
     }
 }
 
@@ -2191,11 +3571,16 @@ mod tests {
 
         let out = detect_price_action(&candles, &cfg);
         assert_eq!(out.breakouts.len(), 1, "got {:?}", out.breakouts);
-        let bo = out.breakouts[0];
+        let bo = &out.breakouts[0];
         assert_eq!(bo.kind, BreakoutKind::Bull);
         assert!((bo.level - 113.0).abs() < 1e-9);
         assert_eq!(bo.bo_time, candles[27].open_time);
         assert_eq!(bo.bp_time, Some(candles[29].open_time));
+        assert!(!bo.bo_reason.setup.is_empty());
+        assert!(bo
+            .bp_reason
+            .as_ref()
+            .is_some_and(|r| !r.setup.is_empty() && !r.signal_bar.is_empty()));
     }
 
     #[test]
@@ -2348,6 +3733,14 @@ mod tests {
     fn test_dynamic_rr_caps_extreme_targets_and_rejects_low_rr() {
         let mut latest = None;
         let good_bar = c(10, 100.0, 102.0, 99.8, 101.8);
+        let dummy_reason = Arc::new(SignalReason {
+            title: "测试信号".into(),
+            context: "测试背景".into(),
+            setup: "测试形态".into(),
+            signal_bar: "测试K线".into(),
+            management: "测试风控".into(),
+            glossary_id: None,
+        });
         // 极远前高 -> 自动封顶 MAX_DYNAMIC_RR
         try_update_candidate(
             &mut latest,
@@ -2362,10 +3755,12 @@ mod tests {
             None,
             true,
             false,
+            false,
             2,
             2.0,
             PaSensitivity::Standard,
             &[],
+            Arc::clone(&dummy_reason),
         );
         let (_, rr, reason) = compute_dynamic_target(&latest.unwrap()).expect("should cap target");
         assert!((rr - MAX_DYNAMIC_RR).abs() < 1e-9);
@@ -2383,11 +3778,36 @@ mod tests {
             bo_level: None,
             is_gap_bar: false,
             is_breakout_pb: false,
+            is_reversal: false,
             quality: 1,
             opposing_swings: [0.0; 4],
             opposing_len: 0,
+            reason: Arc::clone(&dummy_reason),
         };
         assert!(compute_dynamic_target(&cand_low).is_none());
+
+        // 反转形态（如 MTR / W3）按阿布交易者方程要求 >= 1.8R：
+        // 相同 1.5R 测算空间下，顺势形态允许通过，反转形态被拒绝
+        let mut cand_rev_low = PlanCandidate {
+            idx: 10,
+            label: "MTR",
+            is_long: true,
+            entry: 102.0,
+            stop: 100.0,
+            pb_extreme: 102.0,
+            ref_extreme: Some(103.5), // 等距 mm = 105.0 -> 恰好 1.5R
+            bo_level: None,
+            is_gap_bar: false,
+            is_breakout_pb: false,
+            is_reversal: true,
+            quality: 2,
+            opposing_swings: [0.0; 4],
+            opposing_len: 0,
+            reason: dummy_reason,
+        };
+        assert!(compute_dynamic_target(&cand_rev_low).is_none());
+        cand_rev_low.is_reversal = false;
+        assert!(compute_dynamic_target(&cand_rev_low).is_some());
     }
 
     #[test]
@@ -2426,12 +3846,14 @@ mod tests {
 
         let out = detect_price_action(&candles, &cfg);
         assert_eq!(out.gap_bars.len(), 1, "got {:?}", out.gap_bars);
-        let sig = out.gap_bars[0];
+        let sig = &out.gap_bars[0];
         assert!(sig.is_bull);
         assert_eq!(sig.status, GapBarStatus::Confirmed);
         assert_eq!(sig.streak_bars, 23);
         assert_eq!(sig.signal_time, candles[43].open_time);
         assert!((sig.prior_extreme - prior_high).abs() < 1e-9);
+        assert!(!sig.reason.setup.is_empty());
+        assert_eq!(sig.reason.glossary_id, Some("gap_bar_20"));
 
         let plan = out.latest_plan.expect("expected 20GB trade plan");
         assert!(plan.is_long);
@@ -2483,12 +3905,13 @@ mod tests {
 
         let out = detect_price_action(&candles, &cfg);
         assert_eq!(out.gap_bars.len(), 1, "got {:?}", out.gap_bars);
-        let sig = out.gap_bars[0];
+        let sig = &out.gap_bars[0];
         assert!(!sig.is_bull);
         assert_eq!(sig.status, GapBarStatus::Confirmed);
         assert_eq!(sig.streak_bars, 22);
         assert_eq!(sig.signal_time, candles[41].open_time);
         assert!((sig.prior_extreme - prior_low).abs() < 1e-9);
+        assert!(!sig.reason.setup.is_empty());
 
         let plan = out.latest_plan.expect("expected bear 20GB trade plan");
         assert!(!plan.is_long);
@@ -2574,5 +3997,193 @@ mod tests {
         assert_eq!(out_touch.gap_bars.len(), 1);
         assert_eq!(out_touch.gap_bars[0].status, GapBarStatus::Touching);
         assert!(out_touch.latest_plan.is_none());
+    }
+
+    #[test]
+    fn test_detect_h3_wedge_flag_and_signal_reasons_populated() {
+        // 前 26 根多头趋势
+        let mut candles: Vec<Candle> = (0..26)
+            .map(|i| {
+                let base = 100.0 + i as f64 * 1.2;
+                c(i, base, base + 1.4, base - 0.3, base + 1.1)
+            })
+            .collect();
+        // 第一腿回调 -> H1 @ 28
+        candles.push(c(26, 131.0, 131.1, 129.4, 129.6));
+        candles.push(c(27, 129.6, 129.8, 128.5, 128.8));
+        candles.push(c(28, 128.8, 130.3, 128.7, 130.1));
+        // 第二腿回调（与第一腿低点近似双底牛旗）-> H2 @ 30
+        candles.push(c(29, 130.1, 130.2, 128.4, 128.7));
+        candles.push(c(30, 128.7, 130.8, 128.6, 130.5));
+        // 第三腿回调 -> H3 楔形牛旗 @ 32
+        candles.push(c(31, 130.5, 130.6, 128.0, 128.4));
+        candles.push(c(32, 128.4, 131.2, 128.3, 131.0));
+
+        let cfg = PriceActionConfig {
+            enabled: true,
+            ema_filter: true,
+            show_h1_l1: true,
+            show_h2_l2: true,
+            show_bo_bp: false,
+            show_gap_bar: false,
+            show_reversals: false,
+            show_trade_plan: true,
+            ..Default::default()
+        };
+        let out = detect_price_action(&candles, &cfg);
+        assert!(
+            out.bar_counts
+                .iter()
+                .any(|s| s.kind == BarCountKind::H3 && s.open_time == candles[32].open_time),
+            "expected H3 wedge bull flag at bar 32, got {:?}",
+            out.bar_counts
+        );
+        for sig in &out.bar_counts {
+            assert!(!sig.reason.title.is_empty());
+            assert!(!sig.reason.context.is_empty());
+            assert!(!sig.reason.setup.is_empty());
+            assert!(!sig.reason.signal_bar.is_empty());
+            assert!(!sig.reason.management.is_empty());
+        }
+        if let Some(plan) = out.latest_plan {
+            assert!(!plan.reason.title.is_empty());
+            assert!(!plan.reason.management.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_barbwire_detected_and_blocks_low_prob_plans() {
+        let mut candles: Vec<Candle> = (0..22)
+            .map(|i| {
+                let offset = if i % 2 == 0 { 0.3 } else { -0.3 };
+                c(i, 110.0 + offset, 111.0, 109.0, 110.0 - offset)
+            })
+            .collect();
+        // 紧贴 EMA20 的连续 5 根高度重叠十字星/内包线（典型阿布铁丝网）
+        candles.push(c(22, 110.0, 110.8, 109.3, 110.1));
+        candles.push(c(23, 110.1, 110.7, 109.4, 110.0));
+        candles.push(c(24, 110.0, 110.6, 109.5, 110.1));
+        candles.push(c(25, 110.1, 110.7, 109.4, 110.0));
+        candles.push(c(26, 110.0, 110.6, 109.5, 110.1));
+
+        let atr = compute_atr_series(&candles);
+        let ema = compute_ema(&candles, EMA_PERIOD);
+        assert!(is_barbwire_at(&candles, &ema, atr[26].max(1e-9), 26));
+    }
+
+    #[test]
+    fn test_detect_bull_mtr_and_fbo_reversals_with_reasons() {
+        // 1. 构造空头趋势 -> 强阳突破 EMA20 -> 回测前低形成多头 MTR/DB 反转
+        let mut candles: Vec<Candle> = (0..24)
+            .map(|i| {
+                let base = 200.0 - i as f64 * 1.5;
+                c(i, base, base + 0.5, base - 1.8, base - 1.4)
+            })
+            .collect();
+        // 24: 波段最低点 161.0
+        candles.push(c(24, 164.0, 164.2, 161.0, 162.5));
+        // 25-26: 右侧抬高确认 24 为 Swing Low
+        candles.push(c(25, 162.5, 165.5, 162.2, 165.0));
+        candles.push(c(26, 165.0, 168.5, 164.8, 168.0));
+        // 27-28: 强阳线站上 EMA20，开启 bull_mtr_watch
+        candles.push(c(27, 168.0, 174.5, 167.8, 174.0));
+        candles.push(c(28, 174.0, 179.0, 173.5, 178.2));
+        // 29-30: 空头二次回测前低 161.0 附近
+        candles.push(c(29, 178.2, 178.4, 169.0, 169.5));
+        candles.push(c(30, 169.5, 170.0, 163.0, 164.0));
+        // 31: 拒绝新低并在前低附近收强看涨反转阳线 -> 触发 HL MTR / DB
+        candles.push(c(31, 163.2, 168.0, 161.8, 167.6));
+
+        let cfg = PriceActionConfig {
+            enabled: true,
+            show_h1_l1: false,
+            show_h2_l2: false,
+            show_bo_bp: false,
+            show_gap_bar: false,
+            show_reversals: true,
+            show_trade_plan: true,
+            ..Default::default()
+        };
+        let out = detect_price_action(&candles, &cfg);
+        let mtr = out
+            .reversals
+            .iter()
+            .find(|r| {
+                r.is_long && matches!(r.kind, ReversalKind::Mtr | ReversalKind::DoubleExtreme)
+            })
+            .unwrap_or_else(|| panic!("expected bull MTR/DB reversal, got {:?}", out.reversals));
+        assert!(!mtr.reason.title.is_empty());
+        assert!(!mtr.reason.setup.is_empty());
+        assert!(mtr.reason.glossary_id.is_some());
+
+        // 2. 构造震荡区间前高假突破（FBO 做空）
+        let mut range_bars: Vec<Candle> = (0..22)
+            .map(|i| {
+                let wave = if i % 4 < 2 { 100.0 } else { 102.0 };
+                c(i, wave, wave + 1.5, wave - 1.5, wave + 0.3)
+            })
+            .collect();
+        // 22: 清晰区间高点 106.0
+        range_bars.push(c(22, 103.0, 106.0, 102.5, 105.2));
+        // 23-26: 右侧回落区间内（确认 idx 22 为 Swing High）
+        range_bars.push(c(23, 105.2, 105.4, 102.0, 102.4));
+        range_bars.push(c(24, 102.4, 103.2, 100.5, 101.2));
+        range_bars.push(c(25, 101.2, 103.6, 100.8, 103.0));
+        range_bars.push(c(26, 103.0, 105.0, 102.6, 104.8));
+        // 27: 向上刺破前高 106.0 至 107.2 后迅速收阴跌回 104.2 -> 触发 FBO 做空
+        range_bars.push(c(27, 104.8, 107.2, 103.8, 104.1));
+
+        let out_fbo = detect_price_action(&range_bars, &cfg);
+        let fbo = out_fbo
+            .reversals
+            .iter()
+            .find(|r| !r.is_long && r.kind == ReversalKind::FailedBreakout)
+            .unwrap_or_else(|| panic!("expected bear FBO reversal, got {:?}", out_fbo.reversals));
+        assert_eq!(fbo.reason.glossary_id, Some("failed_breakout"));
+        assert!(!fbo.reason.setup.is_empty());
+    }
+
+    #[test]
+    fn test_detect_wedge_top_reversal_with_reason() {
+        let mut candles: Vec<Candle> = (0..18)
+            .map(|i| {
+                let base = 100.0 + i as f64 * 0.4;
+                c(i, base, base + 1.0, base - 0.6, base + 0.5)
+            })
+            .collect();
+        // Push 1: Swing High @ 18 (112.0)
+        candles.push(c(18, 108.0, 112.0, 107.8, 111.2));
+        candles.push(c(19, 111.2, 111.4, 109.2, 109.6));
+        candles.push(c(20, 109.6, 110.2, 108.8, 109.5));
+        candles.push(c(21, 109.5, 111.5, 109.2, 111.2));
+        // Push 2: Swing High @ 22 (116.0, +4.0)
+        candles.push(c(22, 111.2, 116.0, 111.0, 115.2));
+        candles.push(c(23, 115.2, 115.4, 113.0, 113.4));
+        candles.push(c(24, 113.4, 114.0, 112.6, 113.2));
+        candles.push(c(25, 113.2, 115.6, 113.0, 115.3));
+        // Push 3: Swing High @ 26 (118.5, +2.5 动能趋缓)
+        candles.push(c(26, 115.3, 118.5, 115.0, 117.6));
+        candles.push(c(27, 117.6, 118.2, 116.2, 116.5));
+        // 28: 确认 h3 为 Swing High，并在第三推极值附近收强看跌反转阴线 -> 触发 W3
+        candles.push(c(28, 117.8, 118.1, 114.8, 115.0));
+
+        let cfg = PriceActionConfig {
+            enabled: true,
+            show_h1_l1: false,
+            show_h2_l2: false,
+            show_bo_bp: false,
+            show_gap_bar: false,
+            show_reversals: true,
+            show_trade_plan: true,
+            ..Default::default()
+        };
+        let out = detect_price_action(&candles, &cfg);
+        let wedge = out
+            .reversals
+            .iter()
+            .find(|r| !r.is_long && r.kind == ReversalKind::Wedge)
+            .unwrap_or_else(|| panic!("expected Wedge Top reversal, got {:?}", out.reversals));
+        assert_eq!(wedge.reason.glossary_id, Some("wedge"));
+        assert!(!wedge.reason.setup.is_empty());
     }
 }

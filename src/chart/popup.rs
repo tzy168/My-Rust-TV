@@ -1,17 +1,19 @@
 use crate::chart::ChartRenderOutput;
-use crate::drawing::{calc_position_metrics, DrawingKind, DrawingStore};
+use crate::drawing::{calc_position_metrics, DrawingKind, DrawingStore, DrawingStyle};
 use crate::model::Timeframe;
 use crate::theme::{accent_button, ghost_button, tv_input_field, ThemePalette};
 use egui::{Color32, Pos2, RichText, Rounding, Sense, Stroke, Vec2};
 
 use super::ChartTradeAction;
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_drawing_popup(
     ctx: &egui::Context,
     edit_id: u64,
     pos: Pos2,
     default_ray_ts_ms: i64,
     drawings: &mut DrawingStore,
+    last_line_style: &mut Option<DrawingStyle>,
     palette: &ThemePalette,
     out: &mut ChartRenderOutput,
 ) -> bool {
@@ -262,6 +264,9 @@ pub fn render_drawing_popup(
             drawings.push_undo_snapshot();
         }
         if changed {
+            if !matches!(draft.kind, DrawingKind::PositionBox { .. }) {
+                *last_line_style = Some(draft.style.clone());
+            }
             if let Some(d) = drawings.get_mut(edit_id) {
                 *d = draft;
             }

@@ -16,10 +16,10 @@ use crate::replay::{
 use crate::theme::{
     accent_button, apply_egui_theme, draw_candles_icon, draw_chevron_down, draw_close_icon,
     draw_glossary_icon, draw_magnet_icon, draw_moon_icon, draw_redo_icon, draw_replay_icon,
-    draw_reset_icon, draw_search_icon, draw_settings_icon, draw_sun_icon, draw_tool_icon,
-    draw_trash_icon, draw_undo_icon, ghost_button, pill_button, rail_icon_button, toolbar_divider,
-    top_icon_button, tv_input_field, tv_pasteable_input_field, CandleColorScheme, CandleStyle,
-    ThemeMode, ThemePalette,
+    draw_reset_icon, draw_search_icon, draw_settings_icon, draw_stay_drawing_icon, draw_sun_icon,
+    draw_tool_icon, draw_trash_icon, draw_undo_icon, ghost_button, pill_button, rail_icon_button,
+    toolbar_divider, top_icon_button, tv_input_field, tv_pasteable_input_field, CandleColorScheme,
+    CandleStyle, ThemeMode, ThemePalette,
 };
 use crate::trade_panel::{
     render_api_settings_content, render_confirm_modal, render_order_ticket,
@@ -157,6 +157,7 @@ pub struct MyRustTvApp {
     candles: Vec<Candle>,
     viewport: Viewport,
     active_tool: ToolKind,
+    stay_in_drawing_mode: bool,
     drawings: DrawingStore,
     chart_state: ChartInteractionState,
     feed: BinanceFeed,
@@ -231,6 +232,7 @@ impl MyRustTvApp {
             candles: Vec::new(),
             viewport,
             active_tool: ToolKind::Cursor,
+            stay_in_drawing_mode: false,
             drawings,
             chart_state: ChartInteractionState::default(),
             feed,
@@ -1205,7 +1207,7 @@ impl MyRustTvApp {
                                 changed |= ui
                                     .checkbox(
                                         &mut self.config.pa.show_h2_l2,
-                                        "显示 H2 / L2 (二次回调)",
+                                        "显示 H2 / L2 与 H3 / L3 (回调/楔旗)",
                                     )
                                     .changed();
                                 changed |= ui
@@ -1233,6 +1235,15 @@ impl MyRustTvApp {
                                 }
                                 changed |= ui
                                     .checkbox(
+                                        &mut self.config.pa.show_reversals,
+                                        "显示反转形态 (MTR / 双顶底 / 楔形 / 假突破)",
+                                    )
+                                    .on_hover_text(
+                                        "按阿布价格行为学识别主要趋势反转、双顶底、三推楔形与 80% 假突破，按交易者方程要求盈亏比 ≥ 1.8R",
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(
                                         &mut self.config.pa.show_trade_plan,
                                         "显示参考入场 / 止损 / 目标",
                                     )
@@ -1244,7 +1255,7 @@ impl MyRustTvApp {
                                     ui.horizontal(|ui| {
                                         ui.add_space(18.0);
                                         ui.label(
-                                            RichText::new("盈亏比按前高/前低/等距自动计算，点击框体查看详情")
+                                            RichText::new("点击框体展开详情，点击右上角「!」或信号标签查看原因")
                                                 .size(10.5)
                                                 .color(palette.text_muted),
                                         );
@@ -1414,7 +1425,7 @@ impl MyRustTvApp {
                                     ui.horizontal(|ui| {
                                         ui.add_space(18.0);
                                         ui.label(
-                                            RichText::new("按对侧流动性 (DOL) 自动测算，点击框体查看详情")
+                                            RichText::new("点击框体展开详情，点击右上角「!」或信号标签查看原因")
                                                 .size(10.5)
                                                 .color(palette.text_muted),
                                         );
@@ -2090,7 +2101,7 @@ impl MyRustTvApp {
                                 true,
                                 palette,
                             );
-                            if self.focus_symbol_input {
+                            if self.focus_symbol_input && !ui.is_sizing_pass() {
                                 resp.request_focus();
                                 self.focus_symbol_input = false;
                             }
@@ -3161,6 +3172,18 @@ impl MyRustTvApp {
                             }
                             if rail_icon_button(
                                 ui,
+                                self.stay_in_drawing_mode,
+                                true,
+                                "保持绘图模式（连续画线，右键 / Esc 退出）",
+                                palette,
+                                draw_stay_drawing_icon,
+                            )
+                            .clicked()
+                            {
+                                self.stay_in_drawing_mode = !self.stay_in_drawing_mode;
+                            }
+                            if rail_icon_button(
+                                ui,
                                 false,
                                 true,
                                 "重置视图 (R)",
@@ -3602,6 +3625,7 @@ impl eframe::App for MyRustTvApp {
                     &mut self.viewport,
                     &mut self.active_tool,
                     &mut self.config.magnet_enabled,
+                    self.stay_in_drawing_mode,
                     self.config.default_risk_usdt,
                     self.config.candle_style,
                     self.config.candle_color_scheme,
@@ -3620,6 +3644,11 @@ impl eframe::App for MyRustTvApp {
                     active_drawings,
                     &mut self.chart_state,
                 );
+
+                if let Some(term_id) = out.open_glossary_term {
+                    self.glossary.open_term(term_id);
+                    self.show_trade_panels = false;
+                }
 
                 if out.drawings_dirty && !replay_active {
                     self.schedule_drawings_save();
